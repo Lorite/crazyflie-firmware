@@ -24,6 +24,7 @@
  */
 
 #include "mm_flow.h"
+#include "mm_tof.h"
 #include "log.h"
 #include "platform_defaults.h"
 #include "param.h"
@@ -57,14 +58,18 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   float dx_b = this->S[KC_STATE_PX];
   float dy_b = this->S[KC_STATE_PY];
 
-  // Height above origin
+  // Height above origin. With the downward range gate enabled (tofGate.enable and
+  // tofGate.flowUseT, Lorite #127) this is the distance to the surface under the
+  // drone, z minus the terrain offset, so that the flow over an obstacle is scaled
+  // with the obstacle's distance. Disabled (default), it is S[Z], the stock model.
   float z_g = 0.0;
+  const float zSurface = kalmanCoreTofSurfaceDistanceZ(this);
 
   // Saturate height in prediction and correction to avoid singularities
-  if ( this->S[KC_STATE_Z] < 0.1f ) {
+  if ( zSurface < 0.1f ) {
       z_g = 0.1;
   } else {
-      z_g = this->S[KC_STATE_Z];
+      z_g = zSurface;
   }
 
   // Lever-arm induced translational velocity at camera

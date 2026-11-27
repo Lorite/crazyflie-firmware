@@ -66,6 +66,36 @@ typedef enum
 
 
 // The data used by the kalman core implementation.
+/**
+ * State of the downward range gate of mm_tof.c (Lorite #127).
+ *
+ * It lives inside kalmanCoreData_t so that kalmanCoreInit() (and so every
+ * estimator reset) clears it together with the filter state. With the gate
+ * disabled (tofGate.enable = 0, the default) terrainZ stays 0 and the range
+ * model is the stock flat-floor model.
+ */
+typedef struct {
+  // [m] Height of the surface under the drone above the flat floor (z = 0).
+  // The range model is distance = (z - terrainZ) / cos(tilt).
+  float terrainZ;
+
+  // The current run of rejected samples, as implied terrain heights
+  // (z_predicted - distance * cos(tilt))
+  float runSum;
+  float runMin;
+  float runMax;
+  uint16_t runCount;
+
+  // Consecutive rejected samples, across runs. Reset by an accepted sample.
+  uint16_t holdCount;
+
+  // Diagnostics, mirrored to the tofGate log group
+  float lastInnovation; // [m]
+  float lastGate;       // [m]
+  uint32_t rejected;    // rejected samples since init
+  uint32_t steps;       // terrain offset changes since init
+} kalmanCoreTofGate_t;
+
 typedef struct {
   /**
    * Quadrocopter State
@@ -101,6 +131,9 @@ typedef struct {
 
   uint32_t lastPredictionMs;
   uint32_t lastProcessNoiseUpdateMs;
+
+  // Downward range gate (mm_tof.c), inert unless tofGate.enable is set
+  kalmanCoreTofGate_t tofGate;
 } kalmanCoreData_t;
 
 // The parameters used by the filter
