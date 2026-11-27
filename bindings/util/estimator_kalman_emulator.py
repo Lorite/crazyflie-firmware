@@ -14,7 +14,7 @@ class EstimatorKalmanEmulator:
     how they are connected.
 
     """
-    def __init__(self, anchor_positions) -> None:
+    def __init__(self, anchor_positions=None) -> None:
         self.anchor_positions = anchor_positions
         self.accSubSampler = cffirmware.Axis3fSubSampler_t()
         self.gyroSubSampler = cffirmware.Axis3fSubSampler_t()
@@ -27,6 +27,16 @@ class EstimatorKalmanEmulator:
 
         self.EXT_POS_STD_DEV = 0.01
         self.EXT_QUAT_STD_DEV = 4.5e-3
+
+        # Flow deck defaults, as in flowdeck_v1v2.c (fixed std, one 10 ms frame per sample)
+        self.FLOW_STD_FIXED = 2.0
+        self.FLOW_DT = 0.01
+
+        # Latest gyro sample, used by the flow update as in estimator_kalman.c
+        self.gyro_latest = cffirmware.Axis3f()
+
+        # Set to False while the drone is on the ground (supervisorIsFlying() in the firmware)
+        self.quad_is_flying = True
 
         self._is_initialized = False
 
@@ -47,8 +57,8 @@ class EstimatorKalmanEmulator:
             time_ms = int(first_sample[1]['timestamp'])
             self._lazy_init(time_ms)
 
-        # Simplification, assume always flying
-        quad_is_flying = True
+        # Simplification: the caller sets quad_is_flying (default True, always flying)
+        quad_is_flying = self.quad_is_flying
 
         if self.now_ms > self.next_prediction_ms:
             cffirmware.axis3fSubSamplerFinalize(self.accSubSampler)
@@ -74,6 +84,14 @@ class EstimatorKalmanEmulator:
 
         return self.now_ms, external_state
 
+    @staticmethod
+    def zranger2_std_dev(distance: float) -> float:
+        """The range noise model of zranger2.c (the Flow deck v2)"""
+        exp_point_a, exp_std_a = 2.5, 0.0025
+        exp_point_b, exp_std_b = 4.0, 0.2
+        exp_coeff = math.log(exp_std_b / exp_std_a) / (exp_point_b - exp_point_a)
+        return exp_std_a * (1.0 + math.exp(exp_coeff * (distance - exp_point_a)))
+
     def _lazy_init(self, sample_time_ms):
         self.now_ms = sample_time_ms
         self.next_prediction_ms = self.now_ms + self.PREDICT_STEP_MS
@@ -90,9 +108,14 @@ class EstimatorKalmanEmulator:
         # self.coreParams.AttitudeReversion = 0.001
 
         cffirmware.outlierFilterTdoaReset(self.outlierFilterState)
+        self.configure_core_params(self.coreParams)
         cffirmware.kalmanCoreInit(self.coreData, self.coreParams, self.now_ms)
 
         self._is_initialized = True
+
+    def configure_core_params(self, core_params) -> None:
+        """Hook to change the default core parameters before kalmanCoreInit(), override as needed"""
+        pass
 
     def _update_queued_measurements(self, now_ms: int, sensor_samples):
         # Continue processing as long as there is data
@@ -142,6 +165,28 @@ class EstimatorKalmanEmulator:
             gyro.z = float(gyro_data['gyro.z'])
 
             cffirmware.axis3fSubSamplerAccumulate(self.gyroSubSampler, gyro)
+            self.gyro_latest = gyro
+
+        elif sample[0] == 'estTOF':
+            tof_data = sample[1]
+            tof = cffirmware.tofMeasurement_t()
+            tof.timestamp = int(tof_data['timestamp'])
+            tof.distance = float(tof_data['distance'])
+            tof.stdDev = float(tof_data.get('stdDev', self.zranger2_std_dev(tof.distance)))
+
+            cffirmware.kalmanCoreUpdateWithTof(self.coreData, tof)
+
+        elif sample[0] == 'estFlow':
+            flow_data = sample[1]
+            flow = cffirmware.flowMeasurement_t()
+            flow.timestamp = int(flow_data['timestamp'])
+            flow.dpixelx = float(flow_data['dpixelx'])
+            flow.dpixely = float(flow_data['dpixely'])
+            flow.stdDevX = float(flow_data.get('stdDevX', self.FLOW_STD_FIXED))
+            flow.stdDevY = float(flow_data.get('stdDevY', self.FLOW_STD_FIXED))
+            flow.dt = float(flow_data.get('dt', self.FLOW_DT))
+
+            cffirmware.kalmanCoreUpdateWithFlow(self.coreData, flow, self.gyro_latest)
 
         elif sample[0] == 'estExtPose':
             ext_pose = cffirmware.poseMeasurement_t()
