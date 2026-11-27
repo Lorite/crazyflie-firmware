@@ -24,6 +24,142 @@
  */
 
 #include "mm_tof.h"
+#include "log.h"
+#include "param.h"
+
+// Downward range gate (Lorite #127). Disabled by default: with enable = 0 the
+// update below is the stock flat-floor model, line for line.
+#define TOF_GATE_DEFAULT_PARAMS_INIT { \
+  .enable = 0,                         \
+  .flowUseTerrain = 1,                 \
+  .stepSamples = 4,                    \
+  .maxHoldSamples = 20,                \
+  .kSigma = 5.0f,                      \
+  .minGate = 0.05f,                    \
+  .stepTol = 0.04f,                    \
+  .snapTol = 0.05f,                    \
+}
+
+static tofGateParams_t gateParams = TOF_GATE_DEFAULT_PARAMS_INIT;
+
+// Log mirrors of the gate state (the core data is not addressable from here at compile time)
+static float logTerrainZ;
+static float logInnovation;
+static float logGate;
+static uint32_t logRejected;
+static uint32_t logSteps;
+static uint16_t logHold;
+
+void kalmanCoreTofGateDefaultParams(tofGateParams_t* params)
+{
+  *params = (tofGateParams_t)TOF_GATE_DEFAULT_PARAMS_INIT;
+}
+
+tofGateParams_t* kalmanCoreTofGateParams(void)
+{
+  return &gateParams;
+}
+
+float kalmanCoreTofSurfaceDistanceZ(const kalmanCoreData_t* this)
+{
+  if (gateParams.enable && gateParams.flowUseTerrain) {
+    return this->S[KC_STATE_Z] - this->tofGate.terrainZ;
+  }
+  return this->S[KC_STATE_Z];
+}
+
+static void resetRun(kalmanCoreTofGate_t* gate)
+{
+  gate->runSum = 0.0f;
+  gate->runMin = 0.0f;
+  gate->runMax = 0.0f;
+  gate->runCount = 0;
+}
+
+static void addToRun(kalmanCoreTofGate_t* gate, const float surfaceZ)
+{
+  if (gate->runCount == 0) {
+    gate->runMin = surfaceZ;
+    gate->runMax = surfaceZ;
+  } else {
+    gate->runMin = fminf(gate->runMin, surfaceZ);
+    gate->runMax = fmaxf(gate->runMax, surfaceZ);
+  }
+  gate->runSum += surfaceZ;
+  gate->runCount++;
+}
+
+static void moveTerrain(kalmanCoreTofGate_t* gate, float terrainZ)
+{
+  // Back on the floor: snap to it, so that the errors of the steps do not add up
+  if (fabsf(terrainZ) < gateParams.snapTol) {
+    terrainZ = 0.0f;
+  }
+  gate->terrainZ = terrainZ;
+  gate->steps++;
+  gate->holdCount = 0;
+  resetRun(gate);
+}
+
+static void updateMirrors(const kalmanCoreTofGate_t* gate)
+{
+  logTerrainZ = gate->terrainZ;
+  logInnovation = gate->lastInnovation;
+  logGate = gate->lastGate;
+  logRejected = gate->rejected;
+  logSteps = gate->steps;
+  logHold = gate->holdCount;
+}
+
+static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, const float hz, const float cosAngle, const tofMeasurement_t* tof)
+{
+  kalmanCoreTofGate_t* gate = &this->tofGate;
+  const float measuredDistance = tof->distance;
+  const float predictedDistance = (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
+  const float innovation = measuredDistance - predictedDistance;
+
+  // Innovation standard deviation, as in kalmanCoreScalarUpdate() (H has only the z element)
+  const float innovationVar = hz * hz * this->P[KC_STATE_Z][KC_STATE_Z] + tof->stdDev * tof->stdDev;
+  float gateWidth = gateParams.kSigma * sqrtf(innovationVar);
+  if (gateWidth < gateParams.minGate) {
+    gateWidth = gateParams.minGate;
+  }
+  gate->lastInnovation = innovation;
+  gate->lastGate = gateWidth;
+
+  if (fabsf(innovation) <= gateWidth) {
+    resetRun(gate);
+    gate->holdCount = 0;
+    kalmanCoreScalarUpdate(this, H, innovation, tof->stdDev);
+    return;
+  }
+
+  // Rejected. The surface height that this sample implies, given the predicted drone height.
+  gate->rejected++;
+  gate->holdCount++;
+  const float surfaceZ = this->S[KC_STATE_Z] - measuredDistance * cosAngle;
+
+  // A sample that does not agree with the current run starts a new run
+  if (gate->runCount > 0) {
+    const float lo = fminf(gate->runMin, surfaceZ);
+    const float hi = fmaxf(gate->runMax, surfaceZ);
+    if (hi - lo > gateParams.stepTol) {
+      resetRun(gate);
+    }
+  }
+  addToRun(gate, surfaceZ);
+
+  const bool confirmed = gate->runCount >= gateParams.stepSamples;
+  const bool timedOut = gateParams.maxHoldSamples > 0 && gate->holdCount >= gateParams.maxHoldSamples;
+  if (confirmed || timedOut) {
+    // The step is in the terrain, not in the drone height: move the offset, then fuse this sample against it
+    moveTerrain(gate, gate->runSum / gate->runCount);
+    const float newInnovation = measuredDistance - (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
+    gate->lastInnovation = newInnovation;
+    kalmanCoreScalarUpdate(this, H, newInnovation, tof->stdDev);
+  }
+}
+
 
 void kalmanCoreUpdateWithTof(kalmanCoreData_t* this, tofMeasurement_t *tof)
 {
@@ -37,8 +173,7 @@ void kalmanCoreUpdateWithTof(kalmanCoreData_t* this, tofMeasurement_t *tof)
     if (angle < 0.0f) {
       angle = 0.0f;
     }
-    float predictedDistance = this->S[KC_STATE_Z] / cosf(angle);
-    float measuredDistance = tof->distance; // [m]
+    const float cosAngle = cosf(angle);
 
     /*
     The sensor model (Pg.95-96, https://lup.lub.lu.se/student-papers/search/publication/8905295)
@@ -53,9 +188,96 @@ void kalmanCoreUpdateWithTof(kalmanCoreData_t* this, tofMeasurement_t *tof)
     alpha = angle between [line made by measured point <---> sensor] and [the intertial z-axis] 
     */
 
-    h[KC_STATE_Z] = 1 / cosf(angle); // This just acts like a gain for the sensor model. Further updates are done in the scalar update function below
+    h[KC_STATE_Z] = 1 / cosAngle; // This just acts like a gain for the sensor model. Further updates are done in the scalar update function below
 
-    // Scalar update
-    kalmanCoreScalarUpdate(this, &H, measuredDistance-predictedDistance, tof->stdDev);
+    if (gateParams.enable) {
+      updateGated(this, &H, h[KC_STATE_Z], cosAngle, tof);
+    } else {
+      // Stock flat-floor model. Clear any gate state left from an earlier enable.
+      kalmanCoreTofGate_t* gate = &this->tofGate;
+      gate->terrainZ = 0.0f;
+      gate->holdCount = 0;
+      resetRun(gate);
+
+      float predictedDistance = this->S[KC_STATE_Z] / cosAngle;
+      float measuredDistance = tof->distance; // [m]
+      gate->lastInnovation = measuredDistance - predictedDistance;
+      gate->lastGate = 0.0f;
+
+      // Scalar update
+      kalmanCoreScalarUpdate(this, &H, measuredDistance-predictedDistance, tof->stdDev);
+    }
+    updateMirrors(&this->tofGate);
   }
 }
+
+/**
+ * Downward range gate (Lorite #127). The terrain offset is the height of the
+ * surface under the drone above the flat floor. All values are 0 while the
+ * gate is disabled.
+ */
+LOG_GROUP_START(tofGate)
+/**
+ * @brief Height of the surface under the drone above the floor [m]
+ */
+  LOG_ADD(LOG_FLOAT, terrainZ, &logTerrainZ)
+/**
+ * @brief Innovation of the last range sample, measured minus predicted distance [m]
+ */
+  LOG_ADD(LOG_FLOAT, innov, &logInnovation)
+/**
+ * @brief Gate half-width of the last range sample [m] (0 while disabled)
+ */
+  LOG_ADD(LOG_FLOAT, gate, &logGate)
+/**
+ * @brief Range samples rejected since the last estimator reset
+ */
+  LOG_ADD(LOG_UINT32, rejected, &logRejected)
+/**
+ * @brief Changes of the terrain offset since the last estimator reset
+ */
+  LOG_ADD(LOG_UINT32, steps, &logSteps)
+/**
+ * @brief Consecutive rejected samples right now
+ */
+  LOG_ADD(LOG_UINT16, hold, &logHold)
+LOG_GROUP_STOP(tofGate)
+
+/**
+ * Downward range gate (Lorite #127). With enable = 0 (default) the range update
+ * is the stock flat-floor model, so stock and gated fly from the same build.
+ */
+PARAM_GROUP_START(tofGate)
+/**
+ * @brief Nonzero to gate the downward range and track a terrain offset (default: 0, the stock model)
+ */
+  PARAM_ADD(PARAM_UINT8, enable, &gateParams.enable)
+/**
+ * @brief Nonzero to scale the flow with the distance to the surface, z minus the terrain offset (default: 1, only while enabled)
+ */
+  PARAM_ADD(PARAM_UINT8, flowUseT, &gateParams.flowUseTerrain)
+/**
+ * @brief Consecutive rejected samples that must agree before the terrain offset moves (default: 4, 0.1 s at 40 Hz)
+ */
+  PARAM_ADD(PARAM_UINT8, stepN, &gateParams.stepSamples)
+/**
+ * @brief Consecutive rejected samples after which the offset re-bases on the current run, 0 never (default: 20, 0.5 s)
+ */
+  PARAM_ADD(PARAM_UINT8, maxHold, &gateParams.maxHoldSamples)
+/**
+ * @brief Gate half-width in innovation standard deviations (default: 5)
+ */
+  PARAM_ADD(PARAM_FLOAT, kSigma, &gateParams.kSigma)
+/**
+ * @brief Smallest gate half-width [m] (default: 0.05)
+ */
+  PARAM_ADD(PARAM_FLOAT, minGate, &gateParams.minGate)
+/**
+ * @brief Largest spread of the surface heights within one step [m] (default: 0.04)
+ */
+  PARAM_ADD(PARAM_FLOAT, stepTol, &gateParams.stepTol)
+/**
+ * @brief An offset closer than this to the floor snaps to 0 [m] (default: 0.05)
+ */
+  PARAM_ADD(PARAM_FLOAT, snapTol, &gateParams.snapTol)
+PARAM_GROUP_STOP(tofGate)
