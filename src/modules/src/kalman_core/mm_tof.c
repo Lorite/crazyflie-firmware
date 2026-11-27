@@ -34,10 +34,12 @@
   .flowUseTerrain = 1,                 \
   .stepSamples = 4,                    \
   .maxHoldSamples = 20,                \
+  .allowHoles = 0,                     \
   .kSigma = 5.0f,                      \
   .minGate = 0.05f,                    \
   .stepTol = 0.04f,                    \
   .snapTol = 0.05f,                    \
+  .minStdDev = 0.01f,                  \
 }
 
 static tofGateParams_t gateParams = TOF_GATE_DEFAULT_PARAMS_INIT;
@@ -91,8 +93,12 @@ static void addToRun(kalmanCoreTofGate_t* gate, const float surfaceZ)
 
 static void moveTerrain(kalmanCoreTofGate_t* gate, float terrainZ)
 {
-  // Back on the floor: snap to it, so that the errors of the steps do not add up
-  if (fabsf(terrainZ) < gateParams.snapTol) {
+  // Back on the floor: snap to it, so that the errors of the steps do not add up.
+  // A surface below the floor means that the height estimate took part of an earlier,
+  // slow edge. Snapping to the floor then fuses that part back into the height.
+  const bool nearFloor = fabsf(terrainZ) < gateParams.snapTol;
+  const bool belowFloor = terrainZ < 0.0f && !gateParams.allowHoles;
+  if (nearFloor || belowFloor) {
     terrainZ = 0.0f;
   }
   gate->terrainZ = terrainZ;
@@ -117,9 +123,10 @@ static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, cons
   const float measuredDistance = tof->distance;
   const float predictedDistance = (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
   const float innovation = measuredDistance - predictedDistance;
+  const float stdDev = fmaxf(tof->stdDev, gateParams.minStdDev);
 
   // Innovation standard deviation, as in kalmanCoreScalarUpdate() (H has only the z element)
-  const float innovationVar = hz * hz * this->P[KC_STATE_Z][KC_STATE_Z] + tof->stdDev * tof->stdDev;
+  const float innovationVar = hz * hz * this->P[KC_STATE_Z][KC_STATE_Z] + stdDev * stdDev;
   float gateWidth = gateParams.kSigma * sqrtf(innovationVar);
   if (gateWidth < gateParams.minGate) {
     gateWidth = gateParams.minGate;
@@ -130,7 +137,7 @@ static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, cons
   if (fabsf(innovation) <= gateWidth) {
     resetRun(gate);
     gate->holdCount = 0;
-    kalmanCoreScalarUpdate(this, H, innovation, tof->stdDev);
+    kalmanCoreScalarUpdate(this, H, innovation, stdDev);
     return;
   }
 
@@ -156,7 +163,7 @@ static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, cons
     moveTerrain(gate, gate->runSum / gate->runCount);
     const float newInnovation = measuredDistance - (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
     gate->lastInnovation = newInnovation;
-    kalmanCoreScalarUpdate(this, H, newInnovation, tof->stdDev);
+    kalmanCoreScalarUpdate(this, H, newInnovation, stdDev);
   }
 }
 
@@ -265,6 +272,10 @@ PARAM_GROUP_START(tofGate)
  */
   PARAM_ADD(PARAM_UINT8, maxHold, &gateParams.maxHoldSamples)
 /**
+ * @brief Nonzero to allow surfaces below the floor, 0 snaps them to the floor (default: 0)
+ */
+  PARAM_ADD(PARAM_UINT8, holes, &gateParams.allowHoles)
+/**
  * @brief Gate half-width in innovation standard deviations (default: 5)
  */
   PARAM_ADD(PARAM_FLOAT, kSigma, &gateParams.kSigma)
@@ -280,4 +291,8 @@ PARAM_GROUP_START(tofGate)
  * @brief An offset closer than this to the floor snaps to 0 [m] (default: 0.05)
  */
   PARAM_ADD(PARAM_FLOAT, snapTol, &gateParams.snapTol)
+/**
+ * @brief Floor of the range standard deviation while the gate is enabled [m] (default: 0.01, the driver states 2.5 mm)
+ */
+  PARAM_ADD(PARAM_FLOAT, minStd, &gateParams.minStdDev)
 PARAM_GROUP_STOP(tofGate)

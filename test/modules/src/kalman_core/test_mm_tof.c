@@ -232,6 +232,47 @@ void testLeavingThePipeSnapsTheOffsetBackToTheFloor() {
   TEST_ASSERT_EQUAL_UINT32(2, this.tofGate.steps);
 }
 
+void testASurfaceBelowTheFloorSnapsToTheFloor() {
+  // Fixture: the height estimate took a slow edge and reads 0.11 m low
+  params->enable = 1;
+
+  // Test: the range says the floor is 0.11 m further down than the estimate
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT + 0.11f);
+  }
+
+  // Assert: no hole, the 0.11 m goes back into the height
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_INT(1, updateCalls);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.11f, lastError);
+}
+
+void testHolesCanBeAllowed() {
+  // Fixture
+  params->enable = 1;
+  params->allowHoles = 1;
+
+  // Test
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT + 0.11f);
+  }
+
+  // Assert
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, -0.11f, this.tofGate.terrainZ);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.0f, lastError);
+}
+
+void testTheRangeStdHasAFloorWhileEnabled() {
+  // Fixture
+  params->enable = 1;
+
+  // Test
+  measure(HEIGHT);
+
+  // Assert
+  TEST_ASSERT_EQUAL_FLOAT(params->minStdDev, lastStdDev);
+}
+
 void testDisagreeingRejectionsDoNotConfirmAStep() {
   // Fixture
   params->enable = 1;
