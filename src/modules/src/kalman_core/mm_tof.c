@@ -91,17 +91,37 @@ static void addToRun(kalmanCoreTofGate_t* gate, const float surfaceZ)
   gate->runCount++;
 }
 
-static void moveTerrain(kalmanCoreTofGate_t* gate, float terrainZ)
+static void moveTerrain(kalmanCoreData_t* this, float terrainZ, const float measuredDistance, const float cosAngle)
 {
+  kalmanCoreTofGate_t* gate = &this->tofGate;
+
   // Back on the floor: snap to it, so that the errors of the steps do not add up.
-  // A surface below the floor means that the height estimate took part of an earlier,
-  // slow edge. Snapping to the floor then fuses that part back into the height.
+  // A real edge reaches the range as a ramp of 0.1 to 0.5 s (the cone sweeps over it,
+  // bench 2026-11-30). The filter takes the start of each ramp as a climb or a descent,
+  // with a vertical velocity that it keeps integrating while the gate rejects the rest.
+  // So the surface that a step implies is off: leaving a 0.25 m box it read 0.06 to
+  // 0.14 m instead of the floor. The floor is the one surface of known height, so this
+  // step is the floor when the implied surface is nearer to the floor than to the old
+  // surface, or below the floor, or when the range itself (which the height estimate
+  // cannot spoil) grew by more than half of the old surface height since the step onto
+  // that surface, whose confirming sample had a settled range.
+  const float distanceZ = measuredDistance * cosAngle;
+  const float oldTerrainZ = gate->terrainZ;
   const bool nearFloor = fabsf(terrainZ) < gateParams.snapTol;
   const bool belowFloor = terrainZ < 0.0f && !gateParams.allowHoles;
-  if (nearFloor || belowFloor) {
+  const bool nearerFloorThanOld = fabsf(terrainZ) < fabsf(terrainZ - oldTerrainZ);
+  const bool rangeLeftTheSurface = oldTerrainZ != 0.0f &&
+    (distanceZ - gate->surfaceDistanceZ) * oldTerrainZ > 0.5f * oldTerrainZ * oldTerrainZ;
+  if (nearFloor || belowFloor || nearerFloorThanOld || rangeLeftTheSurface) {
     terrainZ = 0.0f;
+    // Over the floor the range is the height: re-anchor the height to it, which removes
+    // what the filter took from the edges. Only the height changes, not the velocity or
+    // the covariance, because the error is an offset left by the edges.
+    this->S[KC_STATE_Z] = distanceZ;
+    this->isUpdated = true;
   }
   gate->terrainZ = terrainZ;
+  gate->surfaceDistanceZ = distanceZ;
   gate->steps++;
   gate->holdCount = 0;
   resetRun(gate);
@@ -160,7 +180,7 @@ static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, cons
   const bool timedOut = gateParams.maxHoldSamples > 0 && gate->holdCount >= gateParams.maxHoldSamples;
   if (confirmed || timedOut) {
     // The step is in the terrain, not in the drone height: move the offset, then fuse this sample against it
-    moveTerrain(gate, gate->runSum / gate->runCount);
+    moveTerrain(this, gate->runSum / gate->runCount, measuredDistance, cosAngle);
     const float newInnovation = measuredDistance - (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
     gate->lastInnovation = newInnovation;
     kalmanCoreScalarUpdate(this, H, newInnovation, stdDev);

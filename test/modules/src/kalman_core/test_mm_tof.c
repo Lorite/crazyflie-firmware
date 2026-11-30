@@ -225,11 +225,69 @@ void testLeavingThePipeSnapsTheOffsetBackToTheFloor() {
     measure(HEIGHT + 0.01f);
   }
 
-  // Assert: the offset snaps to 0, and the 1 cm goes into the height
+  // Assert: the offset snaps to 0, and the height is re-anchored to the range over the floor
   TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT + 0.01f, this.S[KC_STATE_Z]);
   TEST_ASSERT_EQUAL_INT(1, updateCalls);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.01f, lastError);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.0f, lastError);
   TEST_ASSERT_EQUAL_UINT32(2, this.tofGate.steps);
+}
+
+void testLeavingAnObstacleReAnchorsTheHeightThatTookPartOfTheEdge() {
+  // Fixture: on the pipe, then the height estimate took 0.08 m of a slow exit ramp as a climb
+  params->enable = 1;
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT - PIPE_TOP);
+  }
+  this.S[KC_STATE_Z] = HEIGHT + 0.08f;
+
+  // Test: back over the floor, the drone is still at HEIGHT
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT);
+  }
+
+  // Assert: the implied surface (0.08 m) is nearer to the floor than to the pipe top, so it is
+  // the floor, and the height goes back to the range
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT, this.S[KC_STATE_Z]);
+}
+
+void testTheRangeTellsTheExitWhenTheHeightDriftedFar() {
+  // Fixture: on the pipe, then the height estimate drifted 0.2 m up (a false climb from a
+  // slow exit ramp, integrated while the gate rejected the rest of the ramp)
+  params->enable = 1;
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT - PIPE_TOP);
+  }
+  this.S[KC_STATE_Z] = HEIGHT + 0.2f;
+
+  // Test: back over the floor
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT);
+  }
+
+  // Assert: the implied surface (0.2 m) is nearer to the pipe top than to the floor, but the
+  // range grew by the whole pipe height since the step onto the pipe, so it is the floor
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT, this.S[KC_STATE_Z]);
+}
+
+void testAStepDownToALowerSurfaceKeepsThatSurface() {
+  // Fixture: on the pipe top
+  params->enable = 1;
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT - PIPE_TOP);
+  }
+
+  // Test: a surface 0.20 m high, nearer to the pipe top than to the floor, and further from
+  // the pipe top than the gate
+  for (int i = 0; i < params->stepSamples; i++) {
+    measure(HEIGHT - 0.20f);
+  }
+
+  // Assert: a new surface, and the height is untouched
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.20f, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_FLOAT(HEIGHT, this.S[KC_STATE_Z]);
 }
 
 void testASurfaceBelowTheFloorSnapsToTheFloor() {
@@ -241,10 +299,11 @@ void testASurfaceBelowTheFloorSnapsToTheFloor() {
     measure(HEIGHT + 0.11f);
   }
 
-  // Assert: no hole, the 0.11 m goes back into the height
+  // Assert: no hole, the height is re-anchored to the range (the 0.11 m goes back into it)
   TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT + 0.11f, this.S[KC_STATE_Z]);
   TEST_ASSERT_EQUAL_INT(1, updateCalls);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.11f, lastError);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.0f, lastError);
 }
 
 void testHolesCanBeAllowed() {

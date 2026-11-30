@@ -89,6 +89,10 @@ typedef struct {
   // Consecutive rejected samples, across runs. Reset by an accepted sample.
   uint16_t holdCount;
 
+  // [m] Vertical distance (distance * cos(tilt)) of the sample that confirmed the step onto
+  // the current surface, to tell a return to the floor in the range itself
+  float surfaceDistanceZ;
+
   // Diagnostics, mirrored to the tofGate log group
   float lastInnovation; // [m]
   float lastGate;       // [m]
