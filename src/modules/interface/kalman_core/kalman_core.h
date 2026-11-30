@@ -134,6 +134,8 @@ typedef struct {
   uint32_t rejected;    // rejected samples since init
   uint32_t steps;       // terrain offset changes since init
   uint32_t resets;      // holds that timed out and fell back to the floor since init
+  uint32_t terrainSinceMs; // when the offset last left the floor (0 m)
+  uint32_t limits;      // fallbacks to the floor by a safety limit (maxTerrain, maxTerrainMs) since init
 } kalmanCoreTofGate_t;
 
 typedef struct {

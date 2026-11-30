@@ -55,6 +55,10 @@ typedef struct {
   float snapTol;           // [m] an offset closer than this to 0 snaps to the flat floor
   float minStdDev;         // [m] floor of the range standard deviation while the gate is enabled (the driver states
                            // about 2.5 mm, below the real noise over a textured floor)
+  float maxTerrain;        // [m] safety limit: a surface further than this from the floor is not accepted, the gate
+                           // falls back to the floor (the stock model). 0: no limit
+  uint16_t maxTerrainMs;   // [ms] safety limit: an offset kept longer than this since it left the floor falls back
+                           // to the floor (the stock model). 0: no limit
 } tofGateParams_t;
 
 // Measurements of TOF from laser sensor
