@@ -66,6 +66,24 @@ typedef enum
 
 
 // The data used by the kalman core implementation.
+
+// Length of the history of the downward range gate (mm_tof.c). It must cover the gate
+// window (tofGate.winMs) at the range rate: 32 samples are 0.8 s at 40 Hz, the most that the
+// Flow deck driver asks for.
+#define KC_TOF_GATE_HISTORY 32
+
+/**
+ * One fused range sample in the history of the downward range gate (Lorite #127).
+ */
+typedef struct {
+  uint32_t timestamp; // [ms]
+  float dz;           // [m] correction of the height that the sample made
+  float dvz;          // [m/s] correction of the vertical velocity (world frame) that the sample made
+  uint16_t dtMs;      // [ms] time since the previous range sample, 0 if not known
+  bool steady;        // fused long enough after the last hold to show only the steady corrections
+  bool absorbed;      // already taken into the steady rates
+} kalmanCoreTofGateSample_t;
+
 /**
  * State of the downward range gate of mm_tof.c (Lorite #127).
  *
@@ -79,25 +97,43 @@ typedef struct {
   // The range model is distance = (z - terrainZ) / cos(tilt).
   float terrainZ;
 
-  // The current run of rejected samples, as implied terrain heights
-  // (z_predicted - distance * cos(tilt))
+  // The last fused samples, the newest at historyHead - 1. windowCount of them are newer
+  // than the last decision, and only these take part in the window test.
+  kalmanCoreTofGateSample_t history[KC_TOF_GATE_HISTORY];
+  uint8_t historyHead;
+  uint8_t historyCount;
+  uint8_t windowCount;
+  uint32_t lastRangeMs;   // the last range sample, fused or held
+  uint32_t lastHoldEndMs; // the last decision or timeout (or the first range sample)
+  uint32_t startMs;       // the first range sample since the estimator reset
+  bool afterTimeout;      // the last hold timed out: the range is fused as in the stock model for a while
+
+  // Steady correction rates: what the fused range corrects per second over a flat surface.
+  // The filter has no accelerometer bias state, so the range keeps correcting the drift of
+  // the IMU, and these rates are that correction.
+  float rateDz;   // [m/s]
+  float rateDvz;  // [m/s^2]
+  float rateTime; // [s] fused time behind the rates, up to their time constant
+
+  // Hold: the range is not fused while an edge (or an outlier) is in progress. The vertical
+  // velocity correction taken back at its start is given back if the surface did not move.
+  uint16_t holdCount;
+  uint32_t holdStartMs;
+  float rollbackDvz;
+
+  // The current run of held samples, as implied surface heights (predicted height minus distance * cos(tilt))
   float runSum;
   float runMin;
   float runMax;
   uint16_t runCount;
 
-  // Consecutive rejected samples, across runs. Reset by an accepted sample.
-  uint16_t holdCount;
-
-  // [m] Vertical distance (distance * cos(tilt)) of the sample that confirmed the step onto
-  // the current surface, to tell a return to the floor in the range itself
-  float surfaceDistanceZ;
-
   // Diagnostics, mirrored to the tofGate log group
   float lastInnovation; // [m]
   float lastGate;       // [m]
+  float lastWindow;     // [m] implied surface over the window (or the hold) minus terrainZ
   uint32_t rejected;    // rejected samples since init
   uint32_t steps;       // terrain offset changes since init
+  uint32_t resets;      // holds that timed out and fell back to the floor since init
 } kalmanCoreTofGate_t;
 
 typedef struct {

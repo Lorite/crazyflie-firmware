@@ -33,26 +33,28 @@
  * The stock model reads the downward range as the height above a flat floor,
  * so an obstacle under the drone (a pipe, a box, a table) pulls the height
  * estimate down by the obstacle height and the controller climbs by as much.
- * The gate rejects a range sample whose innovation is outside the gate. When
- * stepSamples consecutive rejected samples agree on a new surface height, it
- * moves a terrain offset (the height of the surface under the drone) instead
- * of the drone height. With enable = 0 (the default) the code path is the
- * stock one, so the same build flies both behaviors.
+ * The gate keeps a terrain offset (the height of the surface under the drone)
+ * and tells a change of the surface from a change of the height with the IMU:
+ * over a short window it compares the range with the height that the filter
+ * predicts without the range corrections of the window (keeping the steady
+ * corrections of the IMU drift). When they disagree, it takes back what the
+ * edge put into the height and the vertical velocity, holds the range until it
+ * settles, then moves the terrain offset. With enable = 0 (the default) the
+ * code path is the stock one, so the same build flies both behaviors.
  */
 typedef struct {
   uint8_t enable;          // 0: stock flat-floor model (default). 1: gate and terrain offset
   uint8_t flowUseTerrain;  // 1: the flow model scales with z - terrainZ, the distance to the surface (only when enabled)
-  uint8_t stepSamples;     // consecutive rejected samples that must agree before the terrain offset moves
-  uint8_t maxHoldSamples;  // after this many consecutive rejections the offset re-bases on the current run
-  uint8_t allowHoles;      // 0: an offset below the floor snaps to the floor (the height took part of an earlier
-                           // slow edge, so the floor hands it back). 1: surfaces below the floor are allowed
+  uint8_t stepSamples;     // consecutive held samples that must agree before the gate decides
+  uint16_t maxHoldMs;      // [ms] a hold that does not settle within this falls back to the floor (the stock model)
+  uint8_t allowHoles;      // 0: a surface below the floor snaps to the floor. 1: surfaces below the floor are allowed
+  uint16_t windowMs;       // [ms] window of the IMU test: how far back the gate looks for the start of an edge
   float kSigma;            // gate half-width in innovation standard deviations
-  float minGate;           // [m] lower bound of the gate half-width
+  float minGate;           // [m] lower bound of the gate half-width, also the smallest surface change that moves the offset
   float stepTol;           // [m] largest spread (max - min) of the implied surface heights of one run
   float snapTol;           // [m] an offset closer than this to 0 snaps to the flat floor
-  float minStdDev;         // [m] floor of the range standard deviation while the gate is enabled. The driver
-                           // states about 2.5 mm, so the filter follows every sample with a gain near 1 and a
-                           // slow edge (a ramp over the range cone) leaks into the height before the gate sees it
+  float minStdDev;         // [m] floor of the range standard deviation while the gate is enabled (the driver states
+                           // about 2.5 mm, below the real noise over a textured floor)
 } tofGateParams_t;
 
 // Measurements of TOF from laser sensor
