@@ -27,27 +27,71 @@
 #include "log.h"
 #include "param.h"
 
-// Downward range gate (Lorite #127). Disabled by default: with enable = 0 the
-// update below is the stock flat-floor model, line for line.
+// Downward range gate (Lorite #127). Disabled by default: with enable = 0 the update below
+// is the stock flat-floor model, line for line.
+//
+// The problem. The stock model takes the range as the height above a flat floor, so an
+// obstacle under the drone reads as a drop in height. A per-sample innovation gate does not
+// stop this: a real edge reaches the range as a ramp of 0.1 to 0.5 s while the range cone
+// crosses it, and a single sample of the ramp is no larger than the noise, so the start of
+// every ramp leaks into the height (and the vertical velocity) before any gate can trigger.
+//
+// The window test. The gate keeps the corrections that the last fused samples made to the
+// height and the vertical velocity. Taking them back gives the height that the filter would
+// predict without them, from the IMU, and with it the surface that the current range
+// implies. Over a flat surface this surface stays within the noise. After the start of an
+// edge it moves by the size of the edge. The filter has no accelerometer bias state, so over
+// a flat surface the range keeps correcting the drift of the IMU at a steady rate. The gate
+// learns these steady rates from samples away from edges and holds, and takes back only the
+// part of each correction above them.
+//
+// The hold. When the implied surface (or the plain innovation) is off by more than the gate
+// width, the gate takes back the corrections since the start of the edge and holds the
+// range: the filter runs on the IMU, with the steady corrections standing in for the range.
+// When the held samples agree on a surface, the gate decides. A surface that differs from the
+// current one by more than the gate width is a step of the terrain offset. Otherwise the
+// range came back (an outlier) and the velocity corrections are given back. The floor is the
+// one surface of known height, so a decision for the floor re-anchors the height to the range.
+// A hold that does not settle times out and falls back to the stock model. The corrections that
+// the filter makes while it converges (the first second, and the second after a timeout) never
+// enter the window: they are not the start of an edge.
 #define TOF_GATE_DEFAULT_PARAMS_INIT { \
   .enable = 0,                         \
   .flowUseTerrain = 1,                 \
   .stepSamples = 4,                    \
-  .maxHoldSamples = 20,                \
+  .maxHoldMs = 1000,                   \
   .allowHoles = 0,                     \
+  .windowMs = 400,                     \
   .kSigma = 5.0f,                      \
   .minGate = 0.05f,                    \
-  .stepTol = 0.04f,                    \
+  .stepTol = 0.02f,                    \
   .snapTol = 0.05f,                    \
   .minStdDev = 0.01f,                  \
 }
 
+// [s] Time constant of the steady rates. An accelerometer bias is constant over a flight,
+// and motion that the IMU misses averages out over seconds.
+#define TOF_GATE_RATE_TAU 4.0f
+// [s] The steady rates are used once this much fused time is behind them, before they are 0
+#define TOF_GATE_RATE_MIN_TIME 1.0f
+// The steady rates are bounded by what a calibrated IMU can cause: about 0.03 g of
+// accelerometer bias, and the vertical velocity error that it leaves in the filter
+#define TOF_GATE_MAX_RATE_DZ 0.2f  // [m/s]
+#define TOF_GATE_MAX_RATE_DVZ 0.3f // [m/s^2]
+// [ms] After a hold (or the first range sample) the filter takes about a second to correct
+// what the hold left, so its corrections are not steady before
+#define TOF_GATE_RECOVERY_MS 1000
+// [ms] A larger gap between two range samples is not a known interval
+#define TOF_GATE_MAX_DT_MS 200
+
 static tofGateParams_t gateParams = TOF_GATE_DEFAULT_PARAMS_INIT;
+
 
 // Log mirrors of the gate state (the core data is not addressable from here at compile time)
 static float logTerrainZ;
 static float logInnovation;
 static float logGate;
+static float logWindow;
 static uint32_t logRejected;
 static uint32_t logSteps;
 static uint16_t logHold;
@@ -68,6 +112,36 @@ float kalmanCoreTofSurfaceDistanceZ(const kalmanCoreData_t* this)
     return this->S[KC_STATE_Z] - this->tofGate.terrainZ;
   }
   return this->S[KC_STATE_Z];
+}
+
+static float verticalVelocity(const kalmanCoreData_t* this)
+{
+  // The velocity state is in the body frame
+  return this->R[2][0] * this->S[KC_STATE_PX] + this->R[2][1] * this->S[KC_STATE_PY] + this->R[2][2] * this->S[KC_STATE_PZ];
+}
+
+// Adds dvz to the vertical velocity (world frame), through the body frame velocity state
+static void addVerticalVelocity(kalmanCoreData_t* this, const float dvz)
+{
+  this->S[KC_STATE_PX] += this->R[2][0] * dvz;
+  this->S[KC_STATE_PY] += this->R[2][1] * dvz;
+  this->S[KC_STATE_PZ] += this->R[2][2] * dvz;
+}
+
+static float secondsBetween(const uint32_t fromMs, const uint32_t toMs)
+{
+  return (float)(int32_t)(toMs - fromMs) * 0.001f;
+}
+
+static float clampAbs(const float value, const float limit)
+{
+  return fminf(fmaxf(value, -limit), limit);
+}
+
+// Index of the i-th newest sample of the history, i = 1 for the newest
+static int historyIndex(const kalmanCoreTofGate_t* gate, const int i)
+{
+  return (gate->historyHead + KC_TOF_GATE_HISTORY - i) % KC_TOF_GATE_HISTORY;
 }
 
 static void resetRun(kalmanCoreTofGate_t* gate)
@@ -91,40 +165,197 @@ static void addToRun(kalmanCoreTofGate_t* gate, const float surfaceZ)
   gate->runCount++;
 }
 
-static void moveTerrain(kalmanCoreData_t* this, float terrainZ, const float measuredDistance, const float cosAngle)
+// Ends the window and any hold: a decision, a timeout, or a reset
+static void endWindow(kalmanCoreTofGate_t* gate, const uint32_t nowMs)
+{
+  gate->lastHoldEndMs = nowMs;
+  gate->windowCount = 0;
+  gate->holdCount = 0;
+  gate->rollbackDvz = 0.0f;
+  resetRun(gate);
+}
+
+static void clearGate(kalmanCoreTofGate_t* gate, const uint32_t nowMs)
+{
+  gate->historyHead = 0;
+  gate->historyCount = 0;
+  gate->afterTimeout = false;
+  endWindow(gate, nowMs);
+}
+
+// Takes the samples that left the window into the steady rates: a running mean at first,
+// then a low pass with the time constant TOF_GATE_RATE_TAU. A sample in the window may still
+// be the start of an edge, and a sample soon after a hold shows the filter correcting what
+// the hold left, so neither shows the steady corrections.
+static void updateSteadyRates(kalmanCoreTofGate_t* gate, const uint32_t nowMs)
+{
+  for (int i = gate->historyCount; i >= 1; i--) {
+    kalmanCoreTofGateSample_t* sample = &gate->history[historyIndex(gate, i)];
+    if (sample->absorbed || (uint32_t)(nowMs - sample->timestamp) <= gateParams.windowMs) {
+      continue;
+    }
+    sample->absorbed = true;
+    if (!sample->steady || sample->dtMs == 0) {
+      continue;
+    }
+    const float dt = sample->dtMs * 0.001f;
+    gate->rateTime = fminf(gate->rateTime + dt, TOF_GATE_RATE_TAU);
+    const float weight = dt / gate->rateTime;
+    gate->rateDz = clampAbs(gate->rateDz + weight * (sample->dz / dt - gate->rateDz), TOF_GATE_MAX_RATE_DZ);
+    gate->rateDvz = clampAbs(gate->rateDvz + weight * (sample->dvz / dt - gate->rateDvz), TOF_GATE_MAX_RATE_DVZ);
+  }
+}
+
+static void steadyRates(const kalmanCoreTofGate_t* gate, float* rateDz, float* rateDvz)
+{
+  const bool known = gate->rateTime >= TOF_GATE_RATE_MIN_TIME;
+  *rateDz = known ? gate->rateDz : 0.0f;
+  *rateDvz = known ? gate->rateDvz : 0.0f;
+}
+
+// The window test. For each fused sample j of the window, the surface that the current sample
+// implies when the corrections of j and of the later samples are taken back, minus terrainZ.
+// Only the part of each correction above the steady rates is taken back, so the height is the
+// prediction from just before j, with the steady corrections kept. Without an edge these
+// deviations are noise. After an edge that started at sample e, they are the full change for
+// every j up to e, and less after e, where the filter had already taken part of the ramp. The
+// reference is the newest sample that sees the whole change within the range noise: the start
+// of the edge. Its corrections are the rollback, and referenceCount is the number of samples
+// from the newest to the reference. The current sample is a candidate too, with nothing to
+// take back.
+static float windowTest(const kalmanCoreTofGate_t* gate, const float deviationNow, const float noise, const uint32_t nowMs,
+                        float* rollbackDz, float* rollbackDvz, int* referenceCount)
+{
+  float rateDz;
+  float rateDvz;
+  steadyRates(gate, &rateDz, &rateDvz);
+
+  float deviation[KC_TOF_GATE_HISTORY + 1];
+  float dz[KC_TOF_GATE_HISTORY + 1];
+  float dvz[KC_TOF_GATE_HISTORY + 1];
+  deviation[0] = deviationNow;
+  dz[0] = 0.0f;
+  dvz[0] = 0.0f;
+
+  int count = 1;
+  float largest = fabsf(deviationNow);
+  for (int i = 1; i <= gate->windowCount; i++) {
+    const kalmanCoreTofGateSample_t* sample = &gate->history[historyIndex(gate, i)];
+    if ((uint32_t)(nowMs - sample->timestamp) > gateParams.windowMs) {
+      break;
+    }
+    const float dt = sample->dtMs * 0.001f;
+    const float excessDz = sample->dz - rateDz * dt;
+    const float excessDvz = sample->dvz - rateDvz * dt;
+    // A velocity correction has moved the height since it was made
+    dz[count] = dz[count - 1] + excessDz + excessDvz * secondsBetween(sample->timestamp, nowMs);
+    dvz[count] = dvz[count - 1] + excessDvz;
+    deviation[count] = deviationNow - dz[count];
+    largest = fmaxf(largest, fabsf(deviation[count]));
+    count++;
+  }
+
+  int reference = 0;
+  while (fabsf(deviation[reference]) < largest - noise) {
+    reference++;
+  }
+
+  *rollbackDz = dz[reference];
+  *rollbackDvz = dvz[reference];
+  *referenceCount = reference;
+  return deviation[reference];
+}
+
+static void fuse(kalmanCoreData_t* this, arm_matrix_instance_f32* H, const float innovation, const float stdDev, const uint32_t nowMs)
+{
+  kalmanCoreTofGate_t* gate = &this->tofGate;
+  const float z = this->S[KC_STATE_Z];
+  const float vz = verticalVelocity(this);
+  kalmanCoreScalarUpdate(this, H, innovation, stdDev);
+
+  kalmanCoreTofGateSample_t* sample = &gate->history[gate->historyHead];
+  const uint32_t dtMs = nowMs - gate->lastRangeMs;
+  sample->timestamp = nowMs;
+  sample->dz = this->S[KC_STATE_Z] - z;
+  sample->dvz = verticalVelocity(this) - vz;
+  sample->dtMs = dtMs <= TOF_GATE_MAX_DT_MS ? (uint16_t)dtMs : 0;
+  sample->steady = (uint32_t)(nowMs - gate->lastHoldEndMs) >= TOF_GATE_RECOVERY_MS;
+  sample->absorbed = false;
+  gate->historyHead = (gate->historyHead + 1) % KC_TOF_GATE_HISTORY;
+  if (gate->historyCount < KC_TOF_GATE_HISTORY) {
+    gate->historyCount++;
+  }
+  if (gate->windowCount < KC_TOF_GATE_HISTORY) {
+    gate->windowCount++;
+  }
+}
+
+// Starts a hold: takes back what the samples since the start of the edge put into the height
+// and the vertical velocity above the steady corrections, and drops them from the history
+static void startHold(kalmanCoreData_t* this, const float rollbackDz, const float rollbackDvz, const int referenceCount, const uint32_t nowMs)
+{
+  kalmanCoreTofGate_t* gate = &this->tofGate;
+  addVerticalVelocity(this, -rollbackDvz);
+  this->S[KC_STATE_Z] -= rollbackDz;
+  this->isUpdated = true;
+  gate->historyHead = (uint8_t)historyIndex(gate, referenceCount);
+  gate->historyCount -= referenceCount;
+  gate->windowCount -= referenceCount;
+  gate->rollbackDvz = rollbackDvz;
+  gate->holdStartMs = nowMs;
+  resetRun(gate);
+}
+
+// The held samples agree on surfaceZ: decide the surface and start a new window. During the
+// hold the height was the prediction from the start of the edge, with the steady corrections,
+// and surfaceZ is the surface that the range implies with it.
+static void endHold(kalmanCoreData_t* this, float surfaceZ, const float gateWidth, const float distanceZ, const uint32_t nowMs)
 {
   kalmanCoreTofGate_t* gate = &this->tofGate;
 
-  // Back on the floor: snap to it, so that the errors of the steps do not add up.
-  // A real edge reaches the range as a ramp of 0.1 to 0.5 s (the cone sweeps over it,
-  // bench 2026-11-30). The filter takes the start of each ramp as a climb or a descent,
-  // with a vertical velocity that it keeps integrating while the gate rejects the rest.
-  // So the surface that a step implies is off: leaving a 0.25 m box it read 0.06 to
-  // 0.14 m instead of the floor. The floor is the one surface of known height, so this
-  // step is the floor when the implied surface is nearer to the floor than to the old
-  // surface, or below the floor, or when the range itself (which the height estimate
-  // cannot spoil) grew by more than half of the old surface height since the step onto
-  // that surface, whose confirming sample had a settled range.
-  const float distanceZ = measuredDistance * cosAngle;
-  const float oldTerrainZ = gate->terrainZ;
-  const bool nearFloor = fabsf(terrainZ) < gateParams.snapTol;
-  const bool belowFloor = terrainZ < 0.0f && !gateParams.allowHoles;
-  const bool nearerFloorThanOld = fabsf(terrainZ) < fabsf(terrainZ - oldTerrainZ);
-  const bool rangeLeftTheSurface = oldTerrainZ != 0.0f &&
-    (distanceZ - gate->surfaceDistanceZ) * oldTerrainZ > 0.5f * oldTerrainZ * oldTerrainZ;
-  if (nearFloor || belowFloor || nearerFloorThanOld || rangeLeftTheSurface) {
-    terrainZ = 0.0f;
-    // Over the floor the range is the height: re-anchor the height to it, which removes
-    // what the filter took from the edges. Only the height changes, not the velocity or
-    // the covariance, because the error is an offset left by the edges.
-    this->S[KC_STATE_Z] = distanceZ;
-    this->isUpdated = true;
+  // The floor is the one surface of known height: snap to it when close, and below it
+  // unless holes are allowed
+  if (fabsf(surfaceZ) < gateParams.snapTol || (surfaceZ < 0.0f && !gateParams.allowHoles)) {
+    surfaceZ = 0.0f;
   }
-  gate->terrainZ = terrainZ;
-  gate->surfaceDistanceZ = distanceZ;
-  gate->steps++;
-  gate->holdCount = 0;
-  resetRun(gate);
+
+  const bool step = fabsf(surfaceZ - gate->terrainZ) > gateWidth;
+  if (step) {
+    // An edge: the surface moved, the rollback at the start of the hold stays
+    gate->terrainZ = surfaceZ;
+    gate->steps++;
+  } else {
+    // The range came back to the surface (an outlier, or a motion that the IMU had missed):
+    // the velocity corrections were right, give them back
+    addVerticalVelocity(this, gate->rollbackDvz);
+  }
+
+  // On a new obstacle surface the height stays the predicted one, which the surface was taken
+  // from. Otherwise the surface is known (the floor, or the surface before the hold), so the
+  // range gives the height: re-anchor it, which removes the drift of the hold. A Kalman update
+  // of that innovation would also move the vertical velocity.
+  if (!step || surfaceZ == 0.0f) {
+    this->S[KC_STATE_Z] = distanceZ + gate->terrainZ;
+  }
+  this->isUpdated = true;
+  endWindow(gate, nowMs);
+}
+
+// The hold did not settle within maxHoldMs: this is not an edge, and the predicted height
+// cannot be trusted for longer. Fall back to the stock model: the floor, and the height from
+// the range. The velocity corrections taken back at the start of the hold are given back.
+// The vertical velocity may still be off, so the range is fused as in the stock model until
+// the filter has corrected it.
+static void timeOut(kalmanCoreData_t* this, const float distanceZ, const uint32_t nowMs)
+{
+  kalmanCoreTofGate_t* gate = &this->tofGate;
+  addVerticalVelocity(this, gate->rollbackDvz);
+  gate->terrainZ = 0.0f;
+  this->S[KC_STATE_Z] = distanceZ;
+  this->isUpdated = true;
+  gate->resets++;
+  endWindow(gate, nowMs);
+  gate->afterTimeout = true;
 }
 
 static void updateMirrors(const kalmanCoreTofGate_t* gate)
@@ -132,6 +363,7 @@ static void updateMirrors(const kalmanCoreTofGate_t* gate)
   logTerrainZ = gate->terrainZ;
   logInnovation = gate->lastInnovation;
   logGate = gate->lastGate;
+  logWindow = gate->lastWindow;
   logRejected = gate->rejected;
   logSteps = gate->steps;
   logHold = gate->holdCount;
@@ -140,31 +372,74 @@ static void updateMirrors(const kalmanCoreTofGate_t* gate)
 static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, const float hz, const float cosAngle, const tofMeasurement_t* tof)
 {
   kalmanCoreTofGate_t* gate = &this->tofGate;
+  const uint32_t nowMs = tof->timestamp;
   const float measuredDistance = tof->distance;
-  const float predictedDistance = (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
-  const float innovation = measuredDistance - predictedDistance;
+  const float distanceZ = measuredDistance * cosAngle;
+  const float innovation = measuredDistance - (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
   const float stdDev = fmaxf(tof->stdDev, gateParams.minStdDev);
 
   // Innovation standard deviation, as in kalmanCoreScalarUpdate() (H has only the z element)
   const float innovationVar = hz * hz * this->P[KC_STATE_Z][KC_STATE_Z] + stdDev * stdDev;
-  float gateWidth = gateParams.kSigma * sqrtf(innovationVar);
-  if (gateWidth < gateParams.minGate) {
-    gateWidth = gateParams.minGate;
-  }
+  const float gateWidth = fmaxf(gateParams.kSigma * sqrtf(innovationVar), gateParams.minGate);
   gate->lastInnovation = innovation;
   gate->lastGate = gateWidth;
 
-  if (fabsf(innovation) <= gateWidth) {
-    resetRun(gate);
-    gate->holdCount = 0;
-    kalmanCoreScalarUpdate(this, H, innovation, stdDev);
-    return;
+  if (gate->lastRangeMs == 0) {
+    // The first range sample: the filter is still converging
+    gate->startMs = nowMs;
+    gate->lastHoldEndMs = nowMs;
   }
 
-  // Rejected. The surface height that this sample implies, given the predicted drone height.
+  if (gate->holdCount == 0) {
+    updateSteadyRates(gate, nowMs);
+
+    if (gate->afterTimeout && (uint32_t)(nowMs - gate->lastHoldEndMs) < TOF_GATE_RECOVERY_MS) {
+      gate->lastWindow = 0.0f;
+      fuse(this, H, innovation, stdDev, nowMs);
+      // The filter corrects what the hold left, which is not the start of an edge
+      gate->windowCount = 0;
+      gate->lastRangeMs = nowMs;
+      return;
+    }
+    gate->afterTimeout = false;
+
+    float rollbackDz;
+    float rollbackDvz;
+    int referenceCount;
+    // The surface that this sample implies with the predicted height, minus terrainZ
+    const float deviationNow = this->S[KC_STATE_Z] - distanceZ - gate->terrainZ;
+    const float windowDeviation = windowTest(gate, deviationNow, stdDev, nowMs, &rollbackDz, &rollbackDvz, &referenceCount);
+    gate->lastWindow = windowDeviation;
+    if (fabsf(innovation) <= gateWidth && fabsf(windowDeviation) <= gateWidth) {
+      fuse(this, H, innovation, stdDev, nowMs);
+      if ((uint32_t)(nowMs - gate->startMs) < TOF_GATE_RECOVERY_MS) {
+        // The filter converges from its initial height, which is not the start of an edge
+        gate->windowCount = 0;
+      }
+      gate->lastRangeMs = nowMs;
+      return;
+    }
+    startHold(this, rollbackDz, rollbackDvz, referenceCount, nowMs);
+  }
+
+  // During the hold the steady corrections stand in for the range
+  const uint32_t dtMs = nowMs - gate->lastRangeMs;
+  if (dtMs <= TOF_GATE_MAX_DT_MS) {
+    float rateDz;
+    float rateDvz;
+    steadyRates(gate, &rateDz, &rateDvz);
+    const float dt = dtMs * 0.001f;
+    this->S[KC_STATE_Z] += rateDz * dt;
+    addVerticalVelocity(this, rateDvz * dt);
+    this->isUpdated = true;
+  }
+  gate->lastRangeMs = nowMs;
+
   gate->rejected++;
   gate->holdCount++;
-  const float surfaceZ = this->S[KC_STATE_Z] - measuredDistance * cosAngle;
+  // The surface this sample implies with the predicted height
+  const float surfaceZ = this->S[KC_STATE_Z] - distanceZ;
+  gate->lastWindow = surfaceZ - gate->terrainZ;
 
   // A sample that does not agree with the current run starts a new run
   if (gate->runCount > 0) {
@@ -176,14 +451,10 @@ static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, cons
   }
   addToRun(gate, surfaceZ);
 
-  const bool confirmed = gate->runCount >= gateParams.stepSamples;
-  const bool timedOut = gateParams.maxHoldSamples > 0 && gate->holdCount >= gateParams.maxHoldSamples;
-  if (confirmed || timedOut) {
-    // The step is in the terrain, not in the drone height: move the offset, then fuse this sample against it
-    moveTerrain(this, gate->runSum / gate->runCount, measuredDistance, cosAngle);
-    const float newInnovation = measuredDistance - (this->S[KC_STATE_Z] - gate->terrainZ) / cosAngle;
-    gate->lastInnovation = newInnovation;
-    kalmanCoreScalarUpdate(this, H, newInnovation, stdDev);
+  if (gate->runCount >= gateParams.stepSamples) {
+    endHold(this, gate->runSum / gate->runCount, gateWidth, distanceZ, nowMs);
+  } else if (gateParams.maxHoldMs > 0 && (uint32_t)(nowMs - gate->holdStartMs) >= gateParams.maxHoldMs) {
+    timeOut(this, distanceZ, nowMs);
   }
 }
 
@@ -223,13 +494,13 @@ void kalmanCoreUpdateWithTof(kalmanCoreData_t* this, tofMeasurement_t *tof)
       // Stock flat-floor model. Clear any gate state left from an earlier enable.
       kalmanCoreTofGate_t* gate = &this->tofGate;
       gate->terrainZ = 0.0f;
-      gate->holdCount = 0;
-      resetRun(gate);
+      clearGate(gate, tof->timestamp);
 
       float predictedDistance = this->S[KC_STATE_Z] / cosAngle;
       float measuredDistance = tof->distance; // [m]
       gate->lastInnovation = measuredDistance - predictedDistance;
       gate->lastGate = 0.0f;
+      gate->lastWindow = 0.0f;
 
       // Scalar update
       kalmanCoreScalarUpdate(this, &H, measuredDistance-predictedDistance, tof->stdDev);
@@ -257,6 +528,10 @@ LOG_GROUP_START(tofGate)
  */
   LOG_ADD(LOG_FLOAT, gate, &logGate)
 /**
+ * @brief Surface implied with the IMU-only height over the window (or over the hold) minus the terrain offset [m]
+ */
+  LOG_ADD(LOG_FLOAT, window, &logWindow)
+/**
  * @brief Range samples rejected since the last estimator reset
  */
   LOG_ADD(LOG_UINT32, rejected, &logRejected)
@@ -265,7 +540,7 @@ LOG_GROUP_START(tofGate)
  */
   LOG_ADD(LOG_UINT32, steps, &logSteps)
 /**
- * @brief Consecutive rejected samples right now
+ * @brief Held samples right now (0: the range is fused)
  */
   LOG_ADD(LOG_UINT16, hold, &logHold)
 LOG_GROUP_STOP(tofGate)
@@ -284,27 +559,31 @@ PARAM_GROUP_START(tofGate)
  */
   PARAM_ADD(PARAM_UINT8, flowUseT, &gateParams.flowUseTerrain)
 /**
- * @brief Consecutive rejected samples that must agree before the terrain offset moves (default: 4, 0.1 s at 40 Hz)
+ * @brief Consecutive held samples that must agree before the gate decides (default: 4, 0.1 s at 40 Hz)
  */
   PARAM_ADD(PARAM_UINT8, stepN, &gateParams.stepSamples)
 /**
- * @brief Consecutive rejected samples after which the offset re-bases on the current run, 0 never (default: 20, 0.5 s)
+ * @brief Longest hold [ms]: a hold that does not settle within it falls back to the floor, 0 never (default: 1000)
  */
-  PARAM_ADD(PARAM_UINT8, maxHold, &gateParams.maxHoldSamples)
+  PARAM_ADD(PARAM_UINT16, maxHoldMs, &gateParams.maxHoldMs)
 /**
  * @brief Nonzero to allow surfaces below the floor, 0 snaps them to the floor (default: 0)
  */
   PARAM_ADD(PARAM_UINT8, holes, &gateParams.allowHoles)
 /**
+ * @brief Window of the IMU test [ms], how far back the gate looks for the start of an edge (default: 400)
+ */
+  PARAM_ADD(PARAM_UINT16, winMs, &gateParams.windowMs)
+/**
  * @brief Gate half-width in innovation standard deviations (default: 5)
  */
   PARAM_ADD(PARAM_FLOAT, kSigma, &gateParams.kSigma)
 /**
- * @brief Smallest gate half-width [m] (default: 0.05)
+ * @brief Smallest gate half-width [m], also the smallest surface change that moves the offset (default: 0.05)
  */
   PARAM_ADD(PARAM_FLOAT, minGate, &gateParams.minGate)
 /**
- * @brief Largest spread of the surface heights within one step [m] (default: 0.04)
+ * @brief Largest spread of the surface heights of the held samples that agree [m] (default: 0.02)
  */
   PARAM_ADD(PARAM_FLOAT, stepTol, &gateParams.stepTol)
 /**

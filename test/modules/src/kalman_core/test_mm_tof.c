@@ -8,29 +8,37 @@
 
 #include "mock_kalman_core.h"
 
-// The mocked kalmanCoreScalarUpdate() does not change the state, so the drone
-// height stays where the test puts it. The callback records what the update
-// was asked to do.
+// The mocked kalmanCoreScalarUpdate() records what the update was asked to do. With the
+// gains at 0 (the default) it does not change the state, so the drone height stays where the
+// test puts it. With gains it corrects the height and the vertical velocity as a fixed gain
+// filter would, so a test can see what the gate takes back.
 static int updateCalls;
 static float lastError;
 static float lastHz;
 static float lastStdDev;
+static float gainZ;
+static float gainVz;
 
 static void recordScalarUpdate(kalmanCoreData_t* actualThis, arm_matrix_instance_f32* Hm, float error, float stdMeasNoise, int cmock_num_calls) {
-  (void)actualThis;
   (void)cmock_num_calls;
   updateCalls++;
   lastError = error;
   lastHz = Hm->pData[KC_STATE_Z];
   lastStdDev = stdMeasNoise;
+  actualThis->S[KC_STATE_Z] += gainZ * error;
+  actualThis->S[KC_STATE_PZ] += gainVz * error;
 }
 
 static kalmanCoreData_t this;
 static tofGateParams_t* params;
+static uint32_t nowMs;
 
 static const float HEIGHT = 1.0f;     // drone height above the floor [m]
 static const float PIPE_TOP = 0.31f;  // top of pipe 2 of the Paper 3 arena [m]
 static const float STD_DEV = 0.0025f; // the zranger2 noise model at 1 m [m]
+static const uint32_t PERIOD_MS = 25; // range samples at 40 Hz
+static const float PERIOD = 0.025f;
+static const int WARM_UP = 41;        // samples past the first second, the filter start
 
 static void level(kalmanCoreData_t* data) {
   memset(data->R, 0, sizeof(data->R));
@@ -39,16 +47,39 @@ static void level(kalmanCoreData_t* data) {
   data->R[2][2] = 1.0f;
 }
 
+// One range sample, PERIOD_MS after the last one. The height first moves with the vertical
+// velocity, as the prediction of the filter would move it (level, so the body z velocity is
+// the vertical velocity).
 static void measure(const float distance) {
-  tofMeasurement_t tof = {.timestamp = 0, .distance = distance, .stdDev = STD_DEV};
+  nowMs += PERIOD_MS;
+  this.S[KC_STATE_Z] += this.S[KC_STATE_PZ] * PERIOD;
+  tofMeasurement_t tof = {.timestamp = nowMs, .distance = distance, .stdDev = STD_DEV};
   kalmanCoreUpdateWithTof(&this, &tof);
+}
+
+static void measureN(const int count, const float distance) {
+  for (int i = 0; i < count; i++) {
+    measure(distance);
+  }
+}
+
+// Sets the corrections that the newest fused sample made, as a filter would have made them
+static void setNewestCorrections(const float dz, const float dvz) {
+  kalmanCoreTofGateSample_t* sample = &this.tofGate.history[(this.tofGate.historyHead + KC_TOF_GATE_HISTORY - 1) % KC_TOF_GATE_HISTORY];
+  sample->dz = dz;
+  sample->dvz = dvz;
+}
+
+static void stepOntoThePipe(void) {
+  measureN(params->stepSamples, HEIGHT - PIPE_TOP);
 }
 
 void setUp(void) {
   memset(&this, 0, sizeof(this));
   level(&this);
   this.S[KC_STATE_Z] = HEIGHT;
-  this.P[KC_STATE_Z][KC_STATE_Z] = 1e-4f; // 1 cm height standard deviation
+  this.P[KC_STATE_Z][KC_STATE_Z] = 1e-4f; // 1 cm height standard deviation, a gate of about 7 cm
+  nowMs = 10000;
 
   params = kalmanCoreTofGateParams();
   kalmanCoreTofGateDefaultParams(params);
@@ -57,6 +88,8 @@ void setUp(void) {
   lastError = NAN;
   lastHz = NAN;
   lastStdDev = NAN;
+  gainZ = 0.0f;
+  gainVz = 0.0f;
   kalmanCoreScalarUpdate_StubWithCallback(recordScalarUpdate);
 }
 
@@ -135,6 +168,7 @@ void testEnabledGateRejectsAStepToThePipeTop() {
   // Assert: nothing is fused and the height is untouched
   TEST_ASSERT_EQUAL_INT(0, updateCalls);
   TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.rejected);
+  TEST_ASSERT_EQUAL_UINT16(1, this.tofGate.holdCount);
   TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
   TEST_ASSERT_EQUAL_FLOAT(HEIGHT, this.S[KC_STATE_Z]);
 }
@@ -144,15 +178,14 @@ void testAPersistentStepMovesTheTerrainOffsetNotTheHeight() {
   params->enable = 1;
 
   // Test
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
+  stepOntoThePipe();
 
-  // Assert: the last sample confirms the step and is fused against the pipe top
+  // Assert
   TEST_ASSERT_FLOAT_WITHIN(1e-5, PIPE_TOP, this.tofGate.terrainZ);
-  TEST_ASSERT_EQUAL_INT(1, updateCalls);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.0f, lastError);
+  TEST_ASSERT_EQUAL_FLOAT(HEIGHT, this.S[KC_STATE_Z]);
+  TEST_ASSERT_EQUAL_INT(0, updateCalls);
   TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.steps);
+  TEST_ASSERT_EQUAL_UINT16(0, this.tofGate.holdCount);
 }
 
 void testTheStepNeedsStepSamplesAgreeingSamples() {
@@ -160,9 +193,7 @@ void testTheStepNeedsStepSamplesAgreeingSamples() {
   params->enable = 1;
 
   // Test
-  for (int i = 0; i < params->stepSamples - 1; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
+  measureN(params->stepSamples - 1, HEIGHT - PIPE_TOP);
 
   // Assert
   TEST_ASSERT_EQUAL_INT(0, updateCalls);
@@ -172,10 +203,7 @@ void testTheStepNeedsStepSamplesAgreeingSamples() {
 void testAfterTheStepTheRangeIsFusedAgainstTheSurface() {
   // Fixture
   params->enable = 1;
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
-  updateCalls = 0;
+  stepOntoThePipe();
 
   // Test
   measure(HEIGHT - PIPE_TOP + 0.005f);
@@ -188,9 +216,7 @@ void testAfterTheStepTheRangeIsFusedAgainstTheSurface() {
 void testTheFlowModelUsesTheDistanceToTheSurfaceWhenEnabled() {
   // Fixture
   params->enable = 1;
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
+  stepOntoThePipe();
 
   // Test
   float actual = kalmanCoreTofSurfaceDistanceZ(&this);
@@ -213,97 +239,56 @@ void testTheFlowModelCanKeepTheHeight() {
 }
 
 void testLeavingThePipeSnapsTheOffsetBackToTheFloor() {
-  // Fixture: on the pipe, with the height estimate 1 cm off
+  // Fixture: on the pipe
   params->enable = 1;
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
-  updateCalls = 0;
+  stepOntoThePipe();
 
   // Test: back over the floor, which the range says is 1 cm further down than the estimate
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT + 0.01f);
-  }
+  measureN(params->stepSamples, HEIGHT + 0.01f);
 
   // Assert: the offset snaps to 0, and the height is re-anchored to the range over the floor
   TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
   TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT + 0.01f, this.S[KC_STATE_Z]);
-  TEST_ASSERT_EQUAL_INT(1, updateCalls);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.0f, lastError);
   TEST_ASSERT_EQUAL_UINT32(2, this.tofGate.steps);
-}
-
-void testLeavingAnObstacleReAnchorsTheHeightThatTookPartOfTheEdge() {
-  // Fixture: on the pipe, then the height estimate took 0.08 m of a slow exit ramp as a climb
-  params->enable = 1;
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
-  this.S[KC_STATE_Z] = HEIGHT + 0.08f;
-
-  // Test: back over the floor, the drone is still at HEIGHT
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT);
-  }
-
-  // Assert: the implied surface (0.08 m) is nearer to the floor than to the pipe top, so it is
-  // the floor, and the height goes back to the range
-  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT, this.S[KC_STATE_Z]);
-}
-
-void testTheRangeTellsTheExitWhenTheHeightDriftedFar() {
-  // Fixture: on the pipe, then the height estimate drifted 0.2 m up (a false climb from a
-  // slow exit ramp, integrated while the gate rejected the rest of the ramp)
-  params->enable = 1;
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
-  this.S[KC_STATE_Z] = HEIGHT + 0.2f;
-
-  // Test: back over the floor
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT);
-  }
-
-  // Assert: the implied surface (0.2 m) is nearer to the pipe top than to the floor, but the
-  // range grew by the whole pipe height since the step onto the pipe, so it is the floor
-  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT, this.S[KC_STATE_Z]);
 }
 
 void testAStepDownToALowerSurfaceKeepsThatSurface() {
   // Fixture: on the pipe top
   params->enable = 1;
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
+  stepOntoThePipe();
 
-  // Test: a surface 0.20 m high, nearer to the pipe top than to the floor, and further from
-  // the pipe top than the gate
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - 0.20f);
-  }
+  // Test: a surface 0.20 m high, further from the pipe top than the gate
+  measureN(params->stepSamples, HEIGHT - 0.20f);
 
   // Assert: a new surface, and the height is untouched
   TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.20f, this.tofGate.terrainZ);
   TEST_ASSERT_EQUAL_FLOAT(HEIGHT, this.S[KC_STATE_Z]);
 }
 
+void testStackedSurfacesAreTwoSteps() {
+  // Fixture: on a 0.25 m box
+  params->enable = 1;
+  measureN(params->stepSamples, HEIGHT - 0.25f);
+
+  // Test: onto a 0.50 m box on top of it
+  measureN(params->stepSamples, HEIGHT - 0.50f);
+
+  // Assert
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.50f, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_UINT32(2, this.tofGate.steps);
+  TEST_ASSERT_EQUAL_FLOAT(HEIGHT, this.S[KC_STATE_Z]);
+}
+
 void testASurfaceBelowTheFloorSnapsToTheFloor() {
-  // Fixture: the height estimate took a slow edge and reads 0.11 m low
+  // Fixture: the height estimate reads 0.11 m low
   params->enable = 1;
 
   // Test: the range says the floor is 0.11 m further down than the estimate
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT + 0.11f);
-  }
+  measureN(params->stepSamples, HEIGHT + 0.11f);
 
-  // Assert: no hole, the height is re-anchored to the range (the 0.11 m goes back into it)
+  // Assert: no hole, the height is re-anchored to the range
   TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
   TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT + 0.11f, this.S[KC_STATE_Z]);
-  TEST_ASSERT_EQUAL_INT(1, updateCalls);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.0f, lastError);
 }
 
 void testHolesCanBeAllowed() {
@@ -312,13 +297,28 @@ void testHolesCanBeAllowed() {
   params->allowHoles = 1;
 
   // Test
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT + 0.11f);
-  }
+  measureN(params->stepSamples, HEIGHT + 0.11f);
 
-  // Assert
+  // Assert: a surface below the floor, and the height is kept
   TEST_ASSERT_FLOAT_WITHIN(1e-5, -0.11f, this.tofGate.terrainZ);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.0f, lastError);
+  TEST_ASSERT_EQUAL_FLOAT(HEIGHT, this.S[KC_STATE_Z]);
+}
+
+void testAShortBumpIsNotAStep() {
+  // Fixture: a 15 cm pipe on the floor, seen by fewer samples than a decision needs
+  params->enable = 1;
+  measureN(10, HEIGHT);
+
+  // Test: two samples on the pipe, then the floor again
+  measureN(2, HEIGHT - 0.15f);
+  measureN(params->stepSamples, HEIGHT);
+
+  // Assert: the run on the floor ends the hold without a step
+  TEST_ASSERT_EQUAL_UINT32(2 + params->stepSamples, this.tofGate.rejected);
+  TEST_ASSERT_EQUAL_UINT32(0, this.tofGate.steps);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_UINT16(0, this.tofGate.holdCount);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT, this.S[KC_STATE_Z]);
 }
 
 void testTheRangeStdHasAFloorWhileEnabled() {
@@ -346,18 +346,212 @@ void testDisagreeingRejectionsDoNotConfirmAStep() {
   TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
 }
 
-void testALongHoldReBasesOnTheCurrentRun() {
+void testAHoldThatDoesNotSettleTimesOutToTheFloor() {
   // Fixture
   params->enable = 1;
+  const int samplesToTimeOut = params->maxHoldMs / PERIOD_MS + 1;
 
-  // Test: disagreeing rejections until maxHoldSamples
-  for (int i = 0; i < params->maxHoldSamples; i++) {
+  // Test: disagreeing rejections until maxHoldMs after the first one
+  for (int i = 0; i < samplesToTimeOut; i++) {
     measure((i % 2) ? HEIGHT - PIPE_TOP : HEIGHT - 0.15f);
   }
 
-  // Assert: the offset re-bases on the latest run (one sample, the pipe top), and that sample is fused
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, PIPE_TOP, this.tofGate.terrainZ);
+  // Assert: the floor model, with the height from the last sample
+  TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.resets);
+  TEST_ASSERT_EQUAL_UINT16(0, this.tofGate.holdCount);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, ((samplesToTimeOut - 1) % 2) ? HEIGHT - PIPE_TOP : HEIGHT - 0.15f, this.S[KC_STATE_Z]);
+  TEST_ASSERT_EQUAL_INT(0, updateCalls);
+}
+
+void testAfterATimeoutTheRangeIsFusedAsInTheStockModel() {
+  // Fixture: a hold that timed out
+  params->enable = 1;
+  const int samplesToTimeOut = params->maxHoldMs / PERIOD_MS + 1;
+  for (int i = 0; i < samplesToTimeOut; i++) {
+    measure((i % 2) ? HEIGHT - PIPE_TOP : HEIGHT - 0.15f);
+  }
+
+  // Test: a sample far outside the gate, within the recovery time
+  measure(HEIGHT);
+
+  // Assert: fused
   TEST_ASSERT_EQUAL_INT(1, updateCalls);
+  TEST_ASSERT_EQUAL_UINT16(0, this.tofGate.holdCount);
+}
+
+void testTheWindowTestCatchesARampThatThePerSampleGateLetsThrough() {
+  // Fixture: the filter takes half of every innovation into the height
+  params->enable = 1;
+  gainZ = 0.5f;
+  measureN(WARM_UP, HEIGHT);
+  const uint32_t rejected = this.tofGate.rejected;
+
+  // Test: a ramp of 2 cm per sample, each innovation well inside the 7 cm gate
+  float distance = HEIGHT;
+  int samples = 0;
+  while (this.tofGate.rejected == rejected && samples < 10) {
+    distance -= 0.02f;
+    measure(distance);
+    samples++;
+  }
+
+  // Assert: a hold within 5 samples, though the innovations stay small
+  TEST_ASSERT_LESS_OR_EQUAL_INT(5, samples);
+  TEST_ASSERT_LESS_THAN_FLOAT(this.tofGate.lastGate, fabsf(this.tofGate.lastInnovation));
+}
+
+void testTheHoldTakesBackTheStartOfTheRamp() {
+  // Fixture: the filter takes part of every innovation into the height and the vertical velocity
+  params->enable = 1;
+  gainZ = 0.3f;
+  gainVz = 1.0f;
+  measureN(WARM_UP, HEIGHT);
+
+  // Test: a ramp onto the pipe over 6 samples (0.15 s), then the pipe top
+  for (int i = 1; i <= 6; i++) {
+    measure(HEIGHT - PIPE_TOP * i / 6.0f);
+  }
+  measureN(2 * params->stepSamples, HEIGHT - PIPE_TOP);
+
+  // Assert: the ramp left nothing in the height or the vertical velocity, the pipe is the offset
+  TEST_ASSERT_FLOAT_WITHIN(0.005f, HEIGHT, this.S[KC_STATE_Z]);
+  TEST_ASSERT_FLOAT_WITHIN(0.005f, 0.0f, this.S[KC_STATE_PZ]);
+  TEST_ASSERT_FLOAT_WITHIN(0.005f, PIPE_TOP, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.steps);
+}
+
+void testANoStepDecisionGivesTheVelocityCorrectionsBack() {
+  // Fixture: the filter takes part of every innovation into the height and the vertical velocity
+  params->enable = 1;
+  gainZ = 0.3f;
+  gainVz = 1.0f;
+  measureN(WARM_UP, HEIGHT);
+
+  // Test: something passes under the sensor as a ramp, until the gate holds, then the floor again
+  float vzBeforeHold = NAN;
+  for (int i = 1; i <= 5; i++) {
+    const float vz = this.S[KC_STATE_PZ];
+    measure(HEIGHT - 0.03f * i);
+    if (this.tofGate.holdCount == 1) {
+      vzBeforeHold = vz;
+    }
+  }
+  measureN(params->stepSamples, HEIGHT);
+
+  // Assert: the hold took back the ramp, and the decision (no step) gave it back
+  TEST_ASSERT_FALSE(isnan(vzBeforeHold));
+  TEST_ASSERT_EQUAL_UINT32(0, this.tofGate.steps);
+  TEST_ASSERT_EQUAL_UINT16(0, this.tofGate.holdCount);
+  TEST_ASSERT_FLOAT_WITHIN(1e-6, vzBeforeHold, this.S[KC_STATE_PZ]);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT, this.S[KC_STATE_Z]);
+}
+
+void testTheStartOfTheFilterIsNotTakenBack() {
+  // Fixture: the filter starts 0.2 m above the range and converges (the mock takes 80 % of the
+  // innovation, and the height variance shrinks after the first sample)
+  params->enable = 1;
+  gainZ = 0.8f;
+  this.S[KC_STATE_Z] = HEIGHT + 0.2f;
+  this.P[KC_STATE_Z][KC_STATE_Z] = 1.0f;
+  measure(HEIGHT);
+  this.P[KC_STATE_Z][KC_STATE_Z] = 1e-4f;
+
+  // Test
+  measureN(WARM_UP, HEIGHT);
+
+  // Assert: no hold, no terrain offset, the height converged to the range
+  TEST_ASSERT_EQUAL_UINT32(0, this.tofGate.rejected);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_FLOAT_WITHIN(1e-3, HEIGHT, this.S[KC_STATE_Z]);
+}
+
+void testTheSteadyRatesLearnTheCorrectionsOverAFlatFloor() {
+  // Fixture: the range corrects an IMU drift by the same amount at every fused sample
+  params->enable = 1;
+
+  // Test: 3 s over the flat floor
+  for (int i = 0; i < 120; i++) {
+    measure(HEIGHT);
+    setNewestCorrections(-0.001f, -0.0025f);
+  }
+
+  // Assert: the rates are the corrections per second
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, -0.001f / PERIOD, this.tofGate.rateDz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, -0.0025f / PERIOD, this.tofGate.rateDvz);
+  TEST_ASSERT_EQUAL_UINT32(0, this.tofGate.rejected);
+}
+
+void testTheSteadyRatesWaitForTheSamplesToLeaveTheWindow() {
+  // Fixture
+  params->enable = 1;
+
+  // Test: 1.3 s over the flat floor, the first second is the filter start
+  for (int i = 0; i < 52; i++) {
+    measure(HEIGHT);
+    setNewestCorrections(-0.001f, -0.0025f);
+  }
+
+  // Assert: no sample is steady and out of the window yet
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.rateTime);
+}
+
+void testTheSteadyRatesAreBounded() {
+  // Fixture: a window of 0, so that the large corrections do not start holds
+  params->enable = 1;
+  params->windowMs = 0;
+
+  // Test: 3 s of corrections far larger than an IMU bias can cause
+  for (int i = 0; i < 120; i++) {
+    measure(HEIGHT);
+    setNewestCorrections(-0.05f, 0.1f);
+  }
+
+  // Assert
+  TEST_ASSERT_FLOAT_WITHIN(1e-6, -0.2f, this.tofGate.rateDz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-6, 0.3f, this.tofGate.rateDvz);
+}
+
+void testTheSteadyRatesSkipTheRecoveryAfterAHold() {
+  // Fixture: a window of 0 (the corrections below do not start holds), steady rates learned
+  // over 3 s, then a step onto the pipe
+  params->enable = 1;
+  params->windowMs = 0;
+  for (int i = 0; i < 120; i++) {
+    measure(HEIGHT);
+    setNewestCorrections(0.0f, 0.0025f);
+  }
+  stepOntoThePipe();
+  const float rateDvz = this.tofGate.rateDvz;
+
+  // Test: 1 s on the pipe with large corrections, as the filter recovers from the hold
+  for (int i = 0; i < 1000 / (int)PERIOD_MS - 1; i++) {
+    measure(HEIGHT - PIPE_TOP);
+    setNewestCorrections(0.0f, 0.05f);
+  }
+
+  // Assert: the rates did not take them
+  TEST_ASSERT_FLOAT_WITHIN(1e-3, 0.1f, rateDvz);
+  TEST_ASSERT_EQUAL_FLOAT(rateDvz, this.tofGate.rateDvz);
+}
+
+void testTheSteadyRatesStandInForTheRangeDuringAHold() {
+  // Fixture: steady rates of 0.04 m/s and 0.1 m/s^2
+  params->enable = 1;
+  measure(HEIGHT);
+  this.tofGate.rateDz = 0.04f;
+  this.tofGate.rateDvz = 0.1f;
+  this.tofGate.rateTime = 4.0f;
+  const float z = this.S[KC_STATE_Z];
+
+  // Test: two held samples (the first one starts the hold)
+  measureN(2, HEIGHT - PIPE_TOP);
+
+  // Assert: two periods of the steady corrections, and the velocity correction of the first
+  // period has moved the height in the prediction of the second
+  TEST_ASSERT_EQUAL_UINT16(2, this.tofGate.holdCount);
+  TEST_ASSERT_FLOAT_WITHIN(1e-6, 2 * 0.1f * PERIOD, this.S[KC_STATE_PZ]);
+  TEST_ASSERT_FLOAT_WITHIN(1e-6, z + 2 * 0.04f * PERIOD + 0.1f * PERIOD * PERIOD, this.S[KC_STATE_Z]);
 }
 
 void testAnUncertainHeightWidensTheGate() {
@@ -376,6 +570,7 @@ void testAnUncertainHeightWidensTheGate() {
 void testTheGateHasAMinimumWidth() {
   // Fixture: a tiny innovation variance, 5 sigma is about 2 cm
   params->enable = 1;
+  params->minStdDev = 0.001f;
   this.P[KC_STATE_Z][KC_STATE_Z] = 1e-6f;
 
   // Test: 4 cm is inside the 5 cm minimum gate
@@ -401,12 +596,24 @@ void testTheGateFollowsTheTiltModel() {
   TEST_ASSERT_FLOAT_WITHIN(1e-5, 1.0f / cosAngle, lastHz);
 }
 
+void testATiltedStepIsMeasuredVertically() {
+  // Fixture: 20 degrees of tilt, the cone correction is 12.5 degrees
+  params->enable = 1;
+  const float tilt = 20.0f * DEG_TO_RAD;
+  this.R[2][2] = cosf(tilt);
+  const float cosAngle = cosf(tilt - 7.5f * DEG_TO_RAD);
+
+  // Test: the slant range to the pipe top
+  measureN(params->stepSamples, (HEIGHT - PIPE_TOP) / cosAngle);
+
+  // Assert
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, PIPE_TOP, this.tofGate.terrainZ);
+}
+
 void testEstimatorInitClearsTheGateState() {
   // Fixture
   params->enable = 1;
-  for (int i = 0; i < params->stepSamples; i++) {
-    measure(HEIGHT - PIPE_TOP);
-  }
+  stepOntoThePipe();
 
   // Test: kalmanCoreInit() starts with memset of the whole core data
   memset(&this, 0, sizeof(this));
@@ -414,4 +621,5 @@ void testEstimatorInitClearsTheGateState() {
   // Assert
   TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
   TEST_ASSERT_EQUAL_UINT32(0, this.tofGate.steps);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.rateDvz);
 }
