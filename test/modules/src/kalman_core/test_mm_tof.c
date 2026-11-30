@@ -266,8 +266,9 @@ void testAStepDownToALowerSurfaceKeepsThatSurface() {
 }
 
 void testStackedSurfacesAreTwoSteps() {
-  // Fixture: on a 0.25 m box
+  // Fixture: on a 0.25 m box, with no height limit (a site with obstacles above 0.4 m)
   params->enable = 1;
+  params->maxTerrain = 0.0f;
   measureN(params->stepSamples, HEIGHT - 0.25f);
 
   // Test: onto a 0.50 m box on top of it
@@ -378,6 +379,86 @@ void testAfterATimeoutTheRangeIsFusedAsInTheStockModel() {
   // Assert: fused
   TEST_ASSERT_EQUAL_INT(1, updateCalls);
   TEST_ASSERT_EQUAL_UINT16(0, this.tofGate.holdCount);
+}
+
+void testTheSafetyLimitsAreOnByDefault() {
+  // Fixture
+  tofGateParams_t defaults;
+
+  // Test
+  kalmanCoreTofGateDefaultParams(&defaults);
+
+  // Assert
+  TEST_ASSERT_EQUAL_FLOAT(0.4f, defaults.maxTerrain);
+  TEST_ASSERT_EQUAL_UINT16(5000, defaults.maxTerrainMs);
+}
+
+void testAStepFurtherThanMaxTerrainFallsBackToTheFloor() {
+  // Fixture: a height limit below the pipe top
+  params->enable = 1;
+  params->maxTerrain = 0.2f;
+
+  // Test
+  stepOntoThePipe();
+
+  // Assert: the surface is not accepted. The floor model, with the height from the range
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_UINT32(0, this.tofGate.steps);
+  TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.limits);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT - PIPE_TOP, this.S[KC_STATE_Z]);
+  TEST_ASSERT_TRUE(this.tofGate.afterTimeout);
+}
+
+void testTheHeightLimitCountsFromTheFloor() {
+  // Fixture: on a 0.25 m box, with the default height limit of 0.4 m
+  params->enable = 1;
+  measureN(params->stepSamples, HEIGHT - 0.25f);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 0.25f, this.tofGate.terrainZ);
+
+  // Test: a second step of 0.25 m, to 0.50 m above the floor (a staircase of false steps looks the same)
+  measureN(params->stepSamples, HEIGHT - 0.50f);
+
+  // Assert: the limit applies to the distance from the floor, not to the size of the step
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.steps);
+  TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.limits);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT - 0.50f, this.S[KC_STATE_Z]);
+}
+
+void testAnOffsetFallsBackToTheFloorAfterMaxTerrainMs() {
+  // Fixture: on the pipe, with a time limit of 1 s
+  params->enable = 1;
+  params->maxTerrainMs = 1000;
+  stepOntoThePipe();
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, PIPE_TOP, this.tofGate.terrainZ);
+  const uint32_t leftTheFloorMs = this.tofGate.terrainSinceMs;
+
+  // Test: stay over the pipe
+  while (this.tofGate.terrainZ != 0.0f && nowMs < leftTheFloorMs + 2000) {
+    measure(HEIGHT - PIPE_TOP);
+  }
+
+  // Assert: the floor model at the first sample after the limit, with the height from the range
+  // (over a real obstacle this is the stock behavior)
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, this.tofGate.terrainZ);
+  TEST_ASSERT_TRUE(nowMs >= leftTheFloorMs + 1000);
+  TEST_ASSERT_TRUE(nowMs < leftTheFloorMs + 1000 + PERIOD_MS);
+  TEST_ASSERT_EQUAL_UINT32(1, this.tofGate.limits);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, HEIGHT - PIPE_TOP, this.S[KC_STATE_Z]);
+}
+
+void testTheTimeLimitCanBeTurnedOff() {
+  // Fixture: no time limit
+  params->enable = 1;
+  params->maxTerrainMs = 0;
+  stepOntoThePipe();
+
+  // Test: 10 s over the pipe
+  measureN(400, HEIGHT - PIPE_TOP);
+
+  // Assert
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, PIPE_TOP, this.tofGate.terrainZ);
+  TEST_ASSERT_EQUAL_UINT32(0, this.tofGate.limits);
 }
 
 void testTheWindowTestCatchesARampThatThePerSampleGateLetsThrough() {

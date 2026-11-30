@@ -55,6 +55,16 @@
 // A hold that does not settle times out and falls back to the stock model. The corrections that
 // the filter makes while it converges (the first second, and the second after a timeout) never
 // enter the window: they are not the start of an edge.
+//
+// The safety limits. A false step (the IMU and the range disagree, and the gate takes the
+// disagreement for an edge) leaves a terrain offset over the floor, and the drone then flies
+// that much lower than its setpoint, until an edge corrects it. Two limits bound this: a
+// surface further than maxTerrain from the floor is not accepted, and an offset kept for longer
+// than maxTerrainMs since it left the floor is dropped. Both fall back to the stock model. Over
+// the floor this removes the false offset. Over a real obstacle it is the stock behavior: the
+// drone climbs by the height of the obstacle. The defaults cover floor clutter up to 0.4 m (at a
+// flight height of 1 m a false offset then leaves the drone at least 0.6 m above the floor) and
+// a crossing of a 1 m obstacle at 0.3 m/s (about 3.5 s).
 #define TOF_GATE_DEFAULT_PARAMS_INIT { \
   .enable = 0,                         \
   .flowUseTerrain = 1,                 \
@@ -67,6 +77,8 @@
   .stepTol = 0.02f,                    \
   .snapTol = 0.05f,                    \
   .minStdDev = 0.01f,                  \
+  .maxTerrain = 0.4f,                  \
+  .maxTerrainMs = 5000,                \
 }
 
 // [s] Time constant of the steady rates. An accelerometer bias is constant over a flight,
@@ -95,6 +107,7 @@ static float logWindow;
 static uint32_t logRejected;
 static uint32_t logSteps;
 static uint16_t logHold;
+static uint32_t logLimits;
 
 void kalmanCoreTofGateDefaultParams(tofGateParams_t* params)
 {
@@ -290,6 +303,19 @@ static void fuse(kalmanCoreData_t* this, arm_matrix_instance_f32* H, const float
   }
 }
 
+// Falls back to the stock model: the floor, and the height from the range. The vertical
+// velocity may still be off, so the range is fused as in the stock model until the filter has
+// corrected it.
+static void fallBack(kalmanCoreData_t* this, const float distanceZ, const uint32_t nowMs)
+{
+  kalmanCoreTofGate_t* gate = &this->tofGate;
+  gate->terrainZ = 0.0f;
+  this->S[KC_STATE_Z] = distanceZ;
+  this->isUpdated = true;
+  endWindow(gate, nowMs);
+  gate->afterTimeout = true;
+}
+
 // Starts a hold: takes back what the samples since the start of the edge put into the height
 // and the vertical velocity above the steady corrections, and drops them from the history
 static void startHold(kalmanCoreData_t* this, const float rollbackDz, const float rollbackDvz, const int referenceCount, const uint32_t nowMs)
@@ -320,8 +346,19 @@ static void endHold(kalmanCoreData_t* this, float surfaceZ, const float gateWidt
   }
 
   const bool step = fabsf(surfaceZ - gate->terrainZ) > gateWidth;
+  if (step && gateParams.maxTerrain > 0.0f && fabsf(surfaceZ) > gateParams.maxTerrain) {
+    // The safety limit in height: a surface this far from the floor is not accepted. Give the
+    // velocity corrections back and fall back to the stock model.
+    addVerticalVelocity(this, gate->rollbackDvz);
+    gate->limits++;
+    fallBack(this, distanceZ, nowMs);
+    return;
+  }
   if (step) {
     // An edge: the surface moved, the rollback at the start of the hold stays
+    if (gate->terrainZ == 0.0f) {
+      gate->terrainSinceMs = gate->holdStartMs;
+    }
     gate->terrainZ = surfaceZ;
     gate->steps++;
   } else {
@@ -342,20 +379,21 @@ static void endHold(kalmanCoreData_t* this, float surfaceZ, const float gateWidt
 }
 
 // The hold did not settle within maxHoldMs: this is not an edge, and the predicted height
-// cannot be trusted for longer. Fall back to the stock model: the floor, and the height from
-// the range. The velocity corrections taken back at the start of the hold are given back.
-// The vertical velocity may still be off, so the range is fused as in the stock model until
-// the filter has corrected it.
+// cannot be trusted for longer. The velocity corrections taken back at the start of the hold
+// are given back, and the gate falls back to the stock model.
 static void timeOut(kalmanCoreData_t* this, const float distanceZ, const uint32_t nowMs)
 {
   kalmanCoreTofGate_t* gate = &this->tofGate;
   addVerticalVelocity(this, gate->rollbackDvz);
-  gate->terrainZ = 0.0f;
-  this->S[KC_STATE_Z] = distanceZ;
-  this->isUpdated = true;
   gate->resets++;
-  endWindow(gate, nowMs);
-  gate->afterTimeout = true;
+  fallBack(this, distanceZ, nowMs);
+}
+
+// The safety limit in time: the offset left the floor more than maxTerrainMs ago
+static bool terrainTooOld(const kalmanCoreTofGate_t* gate, const uint32_t nowMs)
+{
+  return gateParams.maxTerrainMs > 0 && gate->terrainZ != 0.0f &&
+         (uint32_t)(nowMs - gate->terrainSinceMs) >= gateParams.maxTerrainMs;
 }
 
 static void updateMirrors(const kalmanCoreTofGate_t* gate)
@@ -367,6 +405,7 @@ static void updateMirrors(const kalmanCoreTofGate_t* gate)
   logRejected = gate->rejected;
   logSteps = gate->steps;
   logHold = gate->holdCount;
+  logLimits = gate->limits;
 }
 
 static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, const float hz, const float cosAngle, const tofMeasurement_t* tof)
@@ -388,6 +427,13 @@ static void updateGated(kalmanCoreData_t* this, arm_matrix_instance_f32* H, cons
     // The first range sample: the filter is still converging
     gate->startMs = nowMs;
     gate->lastHoldEndMs = nowMs;
+  }
+
+  if (gate->holdCount == 0 && terrainTooOld(gate, nowMs)) {
+    gate->limits++;
+    fallBack(this, distanceZ, nowMs);
+    gate->lastRangeMs = nowMs;
+    return;
   }
 
   if (gate->holdCount == 0) {
@@ -543,6 +589,10 @@ LOG_GROUP_START(tofGate)
  * @brief Held samples right now (0: the range is fused)
  */
   LOG_ADD(LOG_UINT16, hold, &logHold)
+/**
+ * @brief Fallbacks to the floor by a safety limit (maxTerr, maxTerrMs) since init
+ */
+  LOG_ADD(LOG_UINT32, limits, &logLimits)
 LOG_GROUP_STOP(tofGate)
 
 /**
@@ -594,4 +644,14 @@ PARAM_GROUP_START(tofGate)
  * @brief Floor of the range standard deviation while the gate is enabled [m] (default: 0.01, the driver states 2.5 mm)
  */
   PARAM_ADD(PARAM_FLOAT, minStd, &gateParams.minStdDev)
+/**
+ * @brief Safety limit: the largest distance of a surface from the floor that the gate accepts [m] (default: 0.4, 0: no limit).
+ * A step to a surface further away falls back to the floor (the stock model)
+ */
+  PARAM_ADD(PARAM_FLOAT, maxTerr, &gateParams.maxTerrain)
+/**
+ * @brief Safety limit: the longest time an offset may stay away from the floor [ms] (default: 5000, 0: no limit).
+ * After it the gate falls back to the floor (the stock model)
+ */
+  PARAM_ADD(PARAM_UINT16, maxTerrMs, &gateParams.maxTerrainMs)
 PARAM_GROUP_STOP(tofGate)
