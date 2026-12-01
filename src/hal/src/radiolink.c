@@ -66,14 +66,21 @@ static int radiolinkReceiveCRTPPacket(CRTPPacket *p);
 //Local RSSI variable used to enable logging of RSSI values from Radio
 static uint8_t rssi;
 static bool isConnected;
-static uint32_t lastPacketTick;
+// Written by the syslink task, read by every caller of crtpIsConnected() (the worker task for log.c).
+static volatile uint32_t lastPacketTick;
 static uint16_t count_rx_broadcast;
 static uint16_t count_rx_unicast;
 
 static volatile P2PCallback p2p_callback;
 
 static bool radiolinkIsConnected(void) {
-  return (xTaskGetTickCount() - lastPacketTick) < M2T(RADIO_ACTIVITY_TIMEOUT_MS);
+  // Read lastPacketTick before the tick count. The syslink task (higher priority) can store a newer
+  // lastPacketTick at any instruction of a lower-priority caller. Read in the other order, a packet
+  // dispatched after a tick, between the two reads, made the difference -1 (4294967295 as unsigned):
+  // "not connected" for one call, and log.c then deleted every log block. In this order the stored
+  // tick is never newer than the tick count read after it.
+  const uint32_t lastTick = lastPacketTick;
+  return (xTaskGetTickCount() - lastTick) < M2T(RADIO_ACTIVITY_TIMEOUT_MS);
 }
 
 static struct crtpLinkOperations radiolinkOp =

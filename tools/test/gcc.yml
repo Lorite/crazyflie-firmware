@@ -93,6 +93,9 @@ compiler:
     TEST_SUPPORT:
       files:
         - 'test/testSupport/cfassert_in_test.c'
+    RADIOLINK:
+      files:
+        - 'src/hal/src/radiolink.c'
     ARM_DSP_MATH:
       files:
         - 'vendor/CMSIS/CMSIS/DSP/Source/BasicMathFunctions/arm_add_f32.c'
