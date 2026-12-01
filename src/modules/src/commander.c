@@ -45,7 +45,8 @@ const static setpoint_t nullSetpoint;
 static state_t lastState;
 const static int priorityDisable = COMMANDER_PRIORITY_DISABLE;
 
-static uint32_t lastUpdate;
+// Written by the stabilizer task (commanderGetSetpoint), read by the power manager task.
+static volatile uint32_t lastUpdate;
 static bool enableHighLevel = false;
 
 static QueueHandle_t setpointQueue;
@@ -115,7 +116,13 @@ bool commanderTest(void)
 
 uint32_t commanderGetInactivityTime(void)
 {
-  return xTaskGetTickCount() - lastUpdate;
+  // Read lastUpdate before the tick count. The stabilizer task can store a newer lastUpdate at any
+  // instruction of the (lower-priority) caller. Read in the other order, a setpoint copied after a
+  // tick, between the two reads, made the result 4294967295 ticks, and pmTask() then shut the
+  // Crazyflie down (PM_SYSTEM_SHUTDOWN_TIMEOUT). In this order lastUpdate is never newer than the
+  // tick count read after it.
+  const uint32_t last = lastUpdate;
+  return xTaskGetTickCount() - last;
 }
 
 int commanderGetActivePriority(void)
