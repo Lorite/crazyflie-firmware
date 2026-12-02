@@ -42,6 +42,7 @@
 
 #include "sensors.h"
 #include "commander.h"
+#include "stream_loss_land.h"
 #include "crtp_commander_high_level.h"
 #include "crtp_localization_service.h"
 #include "controller.h"
@@ -336,6 +337,11 @@ static void stabilizerTask(void* param)
         commanderSetSetpoint(&tempSetpoint, COMMANDER_PRIORITY_HIGHLEVEL);
       }
       commanderGetSetpoint(&setpoint, &state);
+      // A stream of position setpoints that stopped hands over to a high-level landing (Lorite fork), before the
+      // supervisor's commander watchdog levels the drone out and then stops the motors.
+      if (canFly) {
+        streamLossLandUpdate(&setpoint, xTaskGetTickCount());
+      }
 
       if (!canFly) {
         // Keep commander state fresh, but do not execute flight setpoints when flying is not allowed.

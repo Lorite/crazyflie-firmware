@@ -47,25 +47,43 @@ int crtpCommanderHighLevelStop(void) { return 0; }
 void crtpCommanderHighLevelTellState(const state_t *state) { (void)state; }
 
 // FreeRTOS queue functions used by commander.c
+// commanderInit() creates two queues. The fake handle is the item size, so a peek copies the right item: the
+// priority (an int) or the setpoint. A handle that was never created (NULL) is the setpoint queue, as before.
+static int queuedPriority;
+
 BaseType_t xQueuePeek(QueueHandle_t xQueue, void * const pvBuffer, TickType_t xTicksToWait) {
-  (void)xQueue; (void)xTicksToWait;
-  memcpy(pvBuffer, &queuedSetpoint, sizeof(queuedSetpoint));
+  (void)xTicksToWait;
+  if ((uintptr_t)xQueue == sizeof(int)) {
+    memcpy(pvBuffer, &queuedPriority, sizeof(queuedPriority));
+  } else {
+    memcpy(pvBuffer, &queuedSetpoint, sizeof(queuedSetpoint));
+  }
   return pdTRUE;
 }
 
+static int queueSends;
+
 BaseType_t xQueueGenericSend(QueueHandle_t xQueue, const void * const pvItemToQueue, TickType_t xTicksToWait, const BaseType_t xCopyPosition) {
   (void)xQueue; (void)pvItemToQueue; (void)xTicksToWait; (void)xCopyPosition;
+  queueSends++;
   return pdPASS;
 }
 
+// stream_loss_land.c (not under test): a landing it started makes commanderSetSetpoint() drop streamed setpoints
+static bool streamLossLandActive;
+bool streamLossLandIsActive(void) { return streamLossLandActive; }
+
 QueueHandle_t xQueueGenericCreateStatic(const UBaseType_t uxQueueLength, const UBaseType_t uxItemSize, uint8_t *pucQueueStorage, StaticQueue_t *pxStaticQueue, const uint8_t ucQueueType) {
-  (void)uxQueueLength; (void)uxItemSize; (void)pucQueueStorage; (void)pxStaticQueue; (void)ucQueueType;
-  return (QueueHandle_t)1;
+  (void)uxQueueLength; (void)pucQueueStorage; (void)pxStaticQueue; (void)ucQueueType;
+  return (QueueHandle_t)(uintptr_t)uxItemSize;
 }
 
 void setUp(void) {
   preemptAfterTickRead = false;
   memset(&queuedSetpoint, 0, sizeof(queuedSetpoint));
+  queuedPriority = COMMANDER_PRIORITY_DISABLE;
+  queueSends = 0;
+  streamLossLandActive = false;
 }
 
 void tearDown(void) {
@@ -107,4 +125,48 @@ void testNoHugeInactivityWhenASetpointArrivesBetweenTheTickReadAndTheLastUpdateR
   // above PM_SYSTEM_SHUTDOWN_TIMEOUT, and pmTask() would call pmSystemShutdown().
   TEST_ASSERT_FALSE(preemptAfterTickRead);
   TEST_ASSERT_LESS_OR_EQUAL_UINT32(1, actual);
+}
+
+void testAStreamedSetpointIsQueuedNormally(void) {
+  commanderInit();
+  queueSends = 0;
+  // Fixture
+  setpoint_t setpoint;
+  memset(&setpoint, 0, sizeof(setpoint));
+
+  // Test
+  commanderSetSetpoint(&setpoint, COMMANDER_PRIORITY_CRTP);
+
+  // Assert
+  TEST_ASSERT_GREATER_THAN_INT(0, queueSends);
+}
+
+void testAStreamedSetpointIsDroppedWhileALostStreamLands(void) {
+  commanderInit();
+  queueSends = 0;
+  // Fixture: stream_loss_land.c handed a lost stream to a high-level landing, and the link came back
+  setpoint_t setpoint;
+  memset(&setpoint, 0, sizeof(setpoint));
+  streamLossLandActive = true;
+
+  // Test
+  commanderSetSetpoint(&setpoint, COMMANDER_PRIORITY_CRTP);
+
+  // Assert: neither the setpoint nor the priority changed, so the landing goes on
+  TEST_ASSERT_EQUAL_INT(0, queueSends);
+}
+
+void testTheLandingItselfIsNotDropped(void) {
+  commanderInit();
+  queueSends = 0;
+  // Fixture
+  setpoint_t setpoint;
+  memset(&setpoint, 0, sizeof(setpoint));
+  streamLossLandActive = true;
+
+  // Test
+  commanderSetSetpoint(&setpoint, COMMANDER_PRIORITY_HIGHLEVEL);
+
+  // Assert
+  TEST_ASSERT_GREATER_THAN_INT(0, queueSends);
 }

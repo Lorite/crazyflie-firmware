@@ -30,6 +30,7 @@
 #include "queue.h"
 
 #include "commander.h"
+#include "stream_loss_land.h"
 #include "crtp_commander.h"
 #include "crtp_commander_high_level.h"
 
@@ -75,6 +76,12 @@ void commanderInit(void)
 void commanderSetSetpoint(setpoint_t *setpoint, int priority)
 {
   int currentPriority;
+
+  // A landing that a lost stream started (stream_loss_land.c, Lorite fork) runs to the ground: a stream that comes
+  // back would otherwise take the priority again and pull the drone up from its descent.
+  if (priority == COMMANDER_PRIORITY_CRTP && streamLossLandIsActive()) {
+    return;
+  }
 
   const BaseType_t peekResult = xQueuePeek(priorityQueue, &currentPriority, 0);
   ASSERT(peekResult == pdTRUE);

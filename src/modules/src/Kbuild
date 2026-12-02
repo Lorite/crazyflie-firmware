@@ -41,6 +41,7 @@ obj-y += serial_4way.o
 obj-y += sound_cf2.o
 obj-y += stabilizer.o
 obj-y += static_mem.o
+obj-y += stream_loss_land.o
 obj-y += supervisor.o
 obj-y += supervisor_state_machine.o
 obj-y += sysload.o
