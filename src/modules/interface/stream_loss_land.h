@@ -31,6 +31,11 @@ bool streamLossLandShouldTrigger(bool enabled, bool isFlying, bool alreadyActive
 /** Called by the stabilizer loop after commanderGetSetpoint(), with the setpoint it got. */
 void streamLossLandUpdate(const setpoint_t *setpoint, uint32_t nowTick);
 
-/** True from the hand-over until the supervisor no longer sees the drone flying. commanderSetSetpoint() drops
- * streamed (CRTP) setpoints meanwhile, so a link that comes back cannot pull the landing drone up again. */
+/** True from the hand-over until the host acknowledges the end of its stream (streamLossLandClear).
+ * commanderSetSetpoint() drops streamed (CRTP) setpoints meanwhile, so a link that comes back, with a host that still
+ * streams the old route, can neither pull the landing drone up nor make the landed drone take off again. */
 bool streamLossLandIsActive(void);
+
+/** Accept streamed setpoints again: called by notifySetpointsStop (the host ended its stream) and by every
+ * high-level takeoff (a new flight). Not by the landing itself, nor by the supervisor seeing the drone landed. */
+void streamLossLandClear(void);

@@ -26,6 +26,11 @@
  * stops the motors when the landing ends. Only a stream of absolute position setpoints (cmdFullState, cmdPosition,
  * the crazyswarm2 teleop node) triggers it: the drone was under position control, so its estimate is good enough to
  * land on. Attitude and velocity streams keep the supervisor's behavior.
+ *
+ * Streamed setpoints stay refused after the landing until the host sends notifySetpointsStop or a high-level takeoff.
+ * A host that lost the link does not know that the drone landed and may still stream its route when the link
+ * returns: clearing at touchdown would make the landed drone take off again (the failure of 2026-07-31, when a
+ * landed drone resumed a goTo route).
  */
 #include "stream_loss_land.h"
 
@@ -63,11 +68,7 @@ bool streamLossLandShouldTrigger(bool isEnabled, bool isFlying, bool alreadyActi
 }
 
 void streamLossLandUpdate(const setpoint_t *setpoint, uint32_t nowTick) {
-  const bool isFlying = supervisorIsFlying();
-  if (active && !isFlying) {
-    active = false;   // landed: streamed setpoints are accepted again
-  }
-  if (!streamLossLandShouldTrigger(enabled != 0, isFlying, active, commanderGetActivePriority(), setpoint, nowTick,
+  if (!streamLossLandShouldTrigger(enabled != 0, supervisorIsFlying(), active, commanderGetActivePriority(), setpoint, nowTick,
                                    M2T(lossMs))) {
     return;
   }
@@ -82,6 +83,10 @@ void streamLossLandUpdate(const setpoint_t *setpoint, uint32_t nowTick) {
 
 bool streamLossLandIsActive(void) {
   return active;
+}
+
+void streamLossLandClear(void) {
+  active = false;
 }
 
 /**
@@ -107,7 +112,7 @@ PARAM_GROUP_STOP(streamloss)
  */
 LOG_GROUP_START(streamloss)
 /**
- * @brief 1 from the hand-over to the landing until the drone no longer flies
+ * @brief 1 from the hand-over to the landing until the host sends notifySetpointsStop or a takeoff
  */
 LOG_ADD(LOG_UINT8, active, &active)
 /**

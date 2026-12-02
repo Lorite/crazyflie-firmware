@@ -55,6 +55,7 @@ such as: take-off, landing, polynomial trajectories.
 #include "static_mem.h"
 #include "mem.h"
 #include "commander.h"
+#include "stream_loss_land.h"
 #include "stabilizer_types.h"
 #include "stabilizer.h"
 
@@ -421,18 +422,21 @@ static int handleCommand(const enum TrajectoryCommand_e command, const uint8_t* 
       ret = set_group_mask((const struct data_set_group_mask*)data);
       break;
     case COMMAND_TAKEOFF:
+      streamLossLandClear();   // a new flight: streamed setpoints are accepted again (stream_loss_land.c)
       ret = takeoff((const struct data_takeoff*)data);
       break;
     case COMMAND_LAND:
       ret = land((const struct data_land*)data);
       break;
     case COMMAND_TAKEOFF_2:
+      streamLossLandClear();
       ret = takeoff2((const struct data_takeoff_2*)data);
       break;
     case COMMAND_LAND_2:
       ret = land2((const struct data_land_2*)data);
       break;
     case COMMAND_TAKEOFF_WITH_VELOCITY:
+      streamLossLandClear();
       ret = takeoff_with_velocity((const struct data_takeoff_with_velocity*)data);
       break;
     case COMMAND_LAND_WITH_VELOCITY:

@@ -50,10 +50,7 @@ void setUp(void) {
 }
 
 void tearDown(void) {
-  // Leave the module idle for the next test: a landed drone clears the latch
-  flying = false;
-  const setpoint_t setpoint = positionSetpoint(0);
-  streamLossLandUpdate(&setpoint, 0);
+  streamLossLandClear();   // leave the module idle for the next test
 }
 
 void testAStalePositionStreamWhileFlyingTriggers(void) {
@@ -112,14 +109,18 @@ void testUpdateRelaxesThenLandsOnceFromWhereTheDroneIs(void) {
   TEST_ASSERT_FALSE(landRelative);
 }
 
-void testTheLatchClearsWhenTheDroneNoLongerFlies(void) {
+void testTheLatchHoldsAfterTheLandingUntilTheHostClearsIt(void) {
   const setpoint_t setpoint = positionSetpoint(1000);
   streamLossLandUpdate(&setpoint, 1000 + LOSS + 1);
   TEST_ASSERT_TRUE(streamLossLandIsActive());
 
+  // Landed: a host that still streams its route must not make the drone take off again
   flying = false;
   streamLossLandUpdate(&setpoint, 9000);
+  TEST_ASSERT_TRUE(streamLossLandIsActive());
 
+  // notifySetpointsStop or a takeoff clears it
+  streamLossLandClear();
   TEST_ASSERT_FALSE(streamLossLandIsActive());
   TEST_ASSERT_EQUAL_INT(1, landCalls);
 }

@@ -30,6 +30,7 @@
 
 #include "cfassert.h"
 #include "commander.h"
+#include "stream_loss_land.h"
 #include "crtp.h"
 
 
@@ -99,6 +100,7 @@ void notifySetpointsStopDecoder(const void *data, size_t datalen)
   ASSERT(datalen == sizeof(struct notifySetpointsStopPacket));
   // Note: The remainValidMillisecs argument is an artifact of the old
   // pull-based high-level commander architecture, and is no longer needed.
+  streamLossLandClear();   // the host knows its stream ended: streamed setpoints are accepted again
   commanderRelaxPriority();
 }
 
