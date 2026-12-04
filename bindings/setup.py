@@ -55,6 +55,7 @@ fw_sources = [
     "src/modules/src/kalman_core/mm_tof.c",
     "src/modules/src/kalman_core/mm_flow.c",
     "src/modules/src/kalman_core/mm_distance.c",
+    "src/modules/src/kalman_core/mm_drag_acc.c",
 ]
 
 cffirmware = Extension(

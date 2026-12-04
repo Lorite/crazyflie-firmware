@@ -29,6 +29,7 @@
 #include "mm_tof.h"
 #include "mm_flow.h"
 #include "mm_distance.h"
+#include "mm_drag_acc.h"
 %}
 
 %include "math3d.h"
@@ -50,6 +51,7 @@
 %include "mm_tof.h"
 %include "mm_flow.h"
 %include "mm_distance.h"
+%include "mm_drag_acc.h"
 
 
 %inline %{

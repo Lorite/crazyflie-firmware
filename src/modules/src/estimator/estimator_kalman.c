@@ -89,6 +89,7 @@
 #include "mm_distance.h"
 #include "mm_absolute_height.h"
 #include "mm_position.h"
+#include "mm_drag_acc.h"
 #include "mm_pose.h"
 #include "mm_tdoa.h"
 #include "mm_flow.h"
@@ -160,6 +161,20 @@ static uint8_t extPoseExtrapMode = EXT_POSE_EXTRAP_OFF;
 // Magnitude of the last latency correction actually applied (m). Logged so a bag can
 // prove the mechanism fired, rather than the campaign having to trust the param.
 static float extrapLastNormM = 0.0f;
+
+// Rotor-drag velocity measurement from the x/y accelerometer (mm_drag_acc.h). Off by
+// default, so the stock behaviour is unchanged. Needs kalman.dragB_x/dragB_y > 0 as well:
+// the update uses the predict's own drag coefficient.
+static uint8_t dragAccEnable = 0;
+static float dragAccStdDev = 0.1f;   // m/s^2, the replayed best of 0.05 / 0.1 / 0.2
+static float dragAccBiasTauS = 5.0f; // s, bias filter time constant while in view
+static float dragAccBias0[2] = {0.0f, 0.0f}; // m/s^2, bias start value after a reset
+static dragAccState_t dragAccState;
+// An external position or pose this recent means Spot (or mocap) sees the drone, so the
+// bias may learn. Matches IN_VIEW_S of the offline replay.
+#define DRAG_ACC_IN_VIEW_MS 300
+static uint32_t lastExtPosMs = 0;
+static bool extPosSeen = false;
 
 /**
  * Quadrocopter State
@@ -274,6 +289,8 @@ static void kalmanTask(void* parameters) {
   #endif
 
     // Run the system dynamics to predict the state forward.
+    bool predicted = false;
+    Axis3f predictAcc = {0};
     if (nowMs >= nextPredictionMs) {
       axis3fSubSamplerFinalize(&accSubSampler);
       axis3fSubSamplerFinalize(&gyroSubSampler);
@@ -284,6 +301,8 @@ static void kalmanTask(void* parameters) {
       // state, so measurement corrections never feed back into the shift.
       const float posBefore[3] = {coreData.S[KC_STATE_X], coreData.S[KC_STATE_Y], coreData.S[KC_STATE_Z]};
       kalmanCorePredict(&coreData, &coreParams, &accSubSampler.subSample, &gyroSubSampler.subSample, nowMs, quadIsFlying);
+      predicted = true;
+      predictAcc = accSubSampler.subSample;
       nextPredictionMs = nowMs + PREDICTION_UPDATE_INTERVAL_MS;
       const float predictDelta[3] = {coreData.S[KC_STATE_X] - posBefore[0],
                                      coreData.S[KC_STATE_Y] - posBefore[1],
@@ -301,6 +320,17 @@ static void kalmanTask(void* parameters) {
     kalmanCoreAddProcessNoise(&coreData, &coreParams, nowMs);
 
     updateQueuedMeasurements(nowMs, quadIsFlying);
+
+    // After the external positions of this loop, as in the offline replay.
+    if (dragAccEnable && predicted) {
+      if (quadIsFlying) {
+        const bool inView = extPosSeen && (nowMs - lastExtPosMs <= DRAG_ACC_IN_VIEW_MS);
+        kalmanCoreUpdateWithDragAcc(&coreData, &coreParams, &dragAccState, &predictAcc, nowMs, inView,
+                                    dragAccStdDev, dragAccBiasTauS);
+      } else {
+        kalmanCoreDragAccPause(&dragAccState);
+      }
+    }
 
     if (kalmanCoreFinalize(&coreData))
     {
@@ -413,10 +443,14 @@ static void updateQueuedMeasurements(const uint32_t nowMs, const bool quadIsFlyi
       case MeasurementTypePosition:
         extrapolateExternalPos(m.data.position.pos, m.data.position.captureAgeMs, nowMs);
         kalmanCoreUpdateWithPosition(&coreData, &m.data.position);
+        lastExtPosMs = nowMs;
+        extPosSeen = true;
         break;
       case MeasurementTypePose:
         extrapolateExternalPos(m.data.pose.pos, m.data.pose.captureAgeMs, nowMs);
         kalmanCoreUpdateWithPose(&coreData, &m.data.pose);
+        lastExtPosMs = nowMs;
+        extPosSeen = true;
         break;
       case MeasurementTypeDistance:
         if(robustTwr){
@@ -483,6 +517,9 @@ void estimatorKalmanInit(void)
   extPoseHistoryReset();
   extrapLastNormM = 0.0f;
 
+  kalmanCoreDragAccInit(&dragAccState, dragAccBias0[0], dragAccBias0[1]);
+  extPosSeen = false;
+
   uint32_t nowMs = T2M(xTaskGetTickCount());
   kalmanCoreInit(&coreData, &coreParams, nowMs);
 }
@@ -517,6 +554,19 @@ LOG_GROUP_START(kalman)
  * 2 state-history displacement). Mirrors the kalman.extPoseExtrap parameter.
  */
   LOG_ADD(LOG_UINT8, extrapMode, &extPoseExtrapMode)
+ /**
+ * @brief Rotor-drag accelerometer update: learned x bias [m/s^2] (kalman.dragAcc).
+ */
+  LOG_ADD(LOG_FLOAT, dragAccBx, &dragAccState.bias[0])
+ /**
+ * @brief Rotor-drag accelerometer update: learned y bias [m/s^2] (kalman.dragAcc).
+ */
+  LOG_ADD(LOG_FLOAT, dragAccBy, &dragAccState.bias[1])
+ /**
+ * @brief Rotor-drag accelerometer update: updates applied since the last reset (wraps).
+ * Streamed so a bag can prove the update ran on that trial.
+ */
+  LOG_ADD(LOG_UINT16, dragAccN, &dragAccState.updates)
  /**
  * @brief State position in the global frame x
  *
@@ -659,6 +709,28 @@ PARAM_GROUP_START(kalman)
  * displacement over the age window (exact for the mean on curved trajectories).
  */
   PARAM_ADD_CORE(PARAM_UINT8, extPoseExtrap, &extPoseExtrapMode)
+/**
+ * @brief Nonzero to use the x/y accelerometer as a rotor-drag body-velocity measurement
+ * in flight (mm_drag_acc.h). Default 0 (upstream behaviour). Also needs dragB_x/dragB_y
+ * set to the drag coefficient in 1/s (0.42 for the lab Crazyflie 2.1+ fit, 2026-12-04).
+ */
+  PARAM_ADD(PARAM_UINT8, dragAcc, &dragAccEnable)
+/**
+ * @brief Std dev of the drag accelerometer measurement, 100 ms mean [m/s^2] (default 0.1)
+ */
+  PARAM_ADD(PARAM_FLOAT, dragAccStd, &dragAccStdDev)
+/**
+ * @brief Time constant of the drag accelerometer bias filter while in view [s] (default 5)
+ */
+  PARAM_ADD(PARAM_FLOAT, dragAccTau, &dragAccBiasTauS)
+/**
+ * @brief Start value of the drag accelerometer x bias after a reset [m/s^2] (default 0)
+ */
+  PARAM_ADD(PARAM_FLOAT, dragAccB0x, &dragAccBias0[0])
+/**
+ * @brief Start value of the drag accelerometer y bias after a reset [m/s^2] (default 0)
+ */
+  PARAM_ADD(PARAM_FLOAT, dragAccB0y, &dragAccBias0[1])
 /**
  * @brief Process noise for x and y acceleration
  */
