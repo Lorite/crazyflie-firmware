@@ -55,6 +55,10 @@ static float expCoeff;
 
 static uint16_t range_last = 0;
 
+// 1 (default, stock behavior): every reading below RANGE_OUTLIER_LIMIT goes into the estimator.
+// 0: the reading is measured and logged, but never fused.
+static uint8_t useInEkf = 1;
+
 static bool isInit;
 
 NO_DMA_CCM_SAFE_ZERO_INIT static VL53L1_Dev_t dev;
@@ -137,7 +141,10 @@ void zRanger2Task(void* arg)
     // check if range is feasible and push into the estimator
     // the sensor should not be able to measure >5 [m], and outliers typically
     // occur as >8 [m] measurements
-    if (range_last < RANGE_OUTLIER_LIMIT) {
+    // Lorite #170 (2026-12-08): rangeDown and the range.zrange log above stay live either way, only
+    // the estimator update is switched. zranger2.ekf 0 keeps the deck on the drone for logging while
+    // the estimator runs without it (the Paper 2+ condition: IMU and external position only).
+    if (useInEkf && range_last < RANGE_OUTLIER_LIMIT) {
       float distance = (float)range_last * 0.001f; // Scale from [mm] to [m]
       float stdDev = expStdA * (1.0f  + expf( expCoeff * (distance - expPointA)));
       rangeEnqueueDownRangeInEstimator(distance, stdDev, xTaskGetTickCount());
@@ -166,3 +173,17 @@ PARAM_GROUP_START(deck)
 PARAM_ADD_CORE(PARAM_UINT8 | PARAM_RONLY, bcZRanger2, &isInit)
 
 PARAM_GROUP_STOP(deck)
+
+/**
+ * Lorite #170: whether the downward range of the Z-ranger v2 (also on the Flow deck v2) is fused in
+ * the state estimator.
+ */
+PARAM_GROUP_START(zranger2)
+
+/**
+ * @brief 1 (default): the range is fused in the estimator. 0: measured and logged only
+ */
+PARAM_ADD(PARAM_UINT8, ekf, &useInEkf)
+
+PARAM_GROUP_STOP(zranger2)
+
