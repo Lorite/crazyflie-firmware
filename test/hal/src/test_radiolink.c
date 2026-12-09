@@ -14,6 +14,17 @@
 
 #include "FreeRTOS.h"
 #include "queue.h"
+#include "autoconf.h"
+
+#ifdef CONFIG_DEBUG_QUEUE_MONITOR
+// allyesconfig (CI kbuild-targets) enables the queue monitor, and radiolinkInit() registers its
+// queues with it. The test links all of radiolink.c, so it provides the registration as a no-op.
+void qmRegisterQueue(xQueueHandle* xQueue, char* fileName, char* queueName) {
+  (void)xQueue;
+  (void)fileName;
+  (void)queueName;
+}
+#endif
 
 // The link is "connected" while a radio packet arrived less than RADIO_ACTIVITY_TIMEOUT_MS ago.
 // radiolinkIsConnected() runs in the caller's task (log.c calls it through crtpIsConnected() from
